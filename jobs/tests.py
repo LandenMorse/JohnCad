@@ -720,6 +720,22 @@ class PollingFallbackTests(DispatchTestBase):
         request.return_value = mock.Mock(status_code=404, content=b'{}', text='{"detail": "not found"}')
         self.assertEqual(bambuddy.queue_item_event('5'), 'missing')
 
+    @mock.patch('jobs.bambuddy.requests.request')
+    def test_queue_item_gives_bambuddys_reason(self, request):
+        """What the print agent reports when a print fails."""
+        client = bambuddy._client()
+        request.return_value = mock.Mock(status_code=200, content=b'{}')
+        for data, expected in (
+            ({'status': 'failed', 'error_message': ' Printer rejected it. '},
+             ('failed', 'Printer rejected it.')),
+            ({'status': 'Printing', 'error_message': None}, ('printing', '')),
+            ({'status': 'failed'}, ('failed', '')),
+        ):
+            request.return_value.json.return_value = {'id': 5, **data}
+            self.assertEqual(client.queue_item('5'), expected)
+        request.return_value = mock.Mock(status_code=404, content=b'{}', text='{"detail": "not found"}')
+        self.assertEqual(client.queue_item('5'), ('missing', ''))
+
 
 class DispatchButtonTests(DispatchTestBase):
     def test_review_retry_dispatch_error(self):

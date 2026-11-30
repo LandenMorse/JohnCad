@@ -141,16 +141,24 @@ class BambuddyClient:
         """
         self._request('POST', START_PATH.format(item_id=queue_id))
 
-    def queue_item_status(self, queue_id):
-        """The queue item's raw status (lowercase), or MISSING if Bambuddy no
-        longer has it."""
+    def queue_item(self, queue_id):
+        """(status, reason) of a queue item: its raw status (lowercase), or
+        MISSING if Bambuddy no longer has it, and the reason Bambuddy gives
+        when it failed (`error_message`, e.g. "No filament loaded on this
+        printer matches the file. ..."), '' if none."""
         try:
             data = self._request('GET', QUEUE_ITEM_PATH.format(item_id=queue_id))
         except BambuddyError as exc:
             if ' returned 404:' in str(exc):
-                return MISSING
+                return MISSING, ''
             raise
-        return str(data.get('status', '')).lower()
+        reason = data.get('error_message')
+        return str(data.get('status', '')).lower(), reason.strip() if isinstance(reason, str) else ''
+
+    def queue_item_status(self, queue_id):
+        """The queue item's raw status (lowercase), or MISSING if Bambuddy no
+        longer has it."""
+        return self.queue_item(queue_id)[0]
 
     def queue_item_event(self, queue_id):
         """'started'/'completed'/'failed' for a queue item's current status,

@@ -462,7 +462,7 @@ class Agent:
     def track(self, item):
         job_id, queue_id = item['id'], item['bambuddy_queue_id']
         try:
-            status = self.bambuddy.queue_item_status(queue_id)
+            status, reason = self.bambuddy.queue_item(queue_id)
         except BambuddyError as exc:
             log.warning('Job #%s: could not read queue item %s: %s', job_id, queue_id, exc)
             return
@@ -477,6 +477,8 @@ class Agent:
         body = {'event': event}
         if event == 'failed':
             body['detail'] = f'Bambuddy queue item is "{status}".'
+            if reason:
+                body['detail'] += f' {reason}'
         try:
             self.home.post(f'jobs/{job_id}/event/', body)
             log.info('Job #%s: reported %s.', job_id, event)
