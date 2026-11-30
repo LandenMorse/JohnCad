@@ -17,7 +17,7 @@ from . import printer_tickets
 from .dispatch import next_staged_jobs, release_next, retry_dispatch
 from .forms import AddPrinterTicketForm, JobApprovalForm, PrinterForm, SlicerTemplateForm
 from .models import AddPrinterTicket, Job, Printer, PrinterAgent, SlicerTemplate
-from .services import approve_job, delete_template, jobs_visible_to, reject_job
+from .services import approve_job, delete_job, delete_template, jobs_visible_to, reject_job
 
 
 @login_required
@@ -106,6 +106,7 @@ def review(request):
     jobs = list(jobs)
     return render(request, 'jobs/review.html', {
         'jobs': jobs,
+        'job_groups': _group_by_status(jobs),
         'classes': classes,
         'printers': JobApprovalForm.approval_choices(),
         'selected_classroom': selected,
@@ -116,6 +117,22 @@ def review(request):
         ),
         'pending_count': sum(job.status == Job.Status.PENDING for job in jobs),
     })
+
+
+REVIEW_STATUS_ORDER = [
+    Job.Status.PENDING, Job.Status.APPROVED, Job.Status.QUEUED, Job.Status.WORKING,
+    Job.Status.FAILED, Job.Status.FINISHED, Job.Status.REJECTED,
+]
+
+
+def _group_by_status(jobs):
+    """[(status label, jobs)] for the statuses that have jobs, needs-attention
+    first; each group keeps the newest-first order of `jobs`."""
+    return [
+        (status.label, [job for job in jobs if job.status == status])
+        for status in REVIEW_STATUS_ORDER
+        if any(job.status == status for job in jobs)
+    ]
 
 
 def _back_to_review(request):
@@ -155,6 +172,17 @@ def review_reject(request, pk):
         messages.success(request, f'Job #{job.id} rejected.')
     else:
         messages.error(request, f'Job #{job.id} is no longer pending.')
+    return _back_to_review(request)
+
+
+@staff_required
+@require_POST
+def review_delete(request, pk):
+    job = get_object_or_404(jobs_visible_to(request.user), pk=pk)
+    if delete_job(job):
+        messages.success(request, f'Job #{pk} deleted.')
+    else:
+        messages.error(request, f'Job #{pk} is queued or printing and cannot be deleted.')
     return _back_to_review(request)
 
 
