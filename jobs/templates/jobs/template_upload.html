@@ -5,7 +5,7 @@
 <p class="subtitle"><a class="back-link" href="{% url 'printers' %}">All printers</a></p>
 
 <div class="card">
-    <p class="subtitle">In OrcaSlicer, choose the printer, filament and process settings you want, clear the plate, and use File &gt; Save Project As. Upload that .3mf here.</p>
+    <p class="subtitle">In OrcaSlicer or Bambu Studio (any version), choose the printer, filament and process settings you want and use File &gt; Save Project As. Upload that .3mf here. Anything on its plate is removed; only the settings are kept.</p>
     <form method="post" enctype="multipart/form-data" class="choice-form">
         {% csrf_token %}
         {{ form.non_field_errors }}

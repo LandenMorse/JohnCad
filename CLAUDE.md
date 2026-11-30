@@ -42,7 +42,11 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   display only), `uploaded_by`, `uploaded_at`. `jobs/threemf.py` (no model
   imports) validates the upload: a zip with `Metadata/project_settings.config`
   (JSON object), at most 50 MB; it is the model field's validator, so forms
-  and the admin share it. The file is never replaced after upload (read-only
+  and the admin share it. On upload `SlicerTemplate.save()` stores
+  `threemf.strip_models()` of the file: models, thumbnails and plate previews
+  dropped, settings files and the "saved by" metadata kept, so a project saved
+  with something on its plate is safe (`scripts/strip_3mf.py` runs the same
+  code on local files). The file is never replaced after upload (read-only
   in the admin): upload a new template instead.
 - `Printer` model (`jobs/models.py`): name, Bambuddy printer id,
   `serial_number`, `is_active`, `templates` (M2M to `SlicerTemplate`: the ones
@@ -139,16 +143,28 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   runs on the host, which is why the site is not run in Docker. Config via settings/env:
   `ORCA_SLICER_DATADIR`, `ORCA_SLICER_TIMEOUT` (300s); the template is
   `job.template.file` (`template_path_for`), never a setting. The
-  command is `<cmd> --arrange 1 --slice 0 --export-3mf <scratch>/output.gcode.3mf
-  [--datadir D] <template.3mf> <stl>`: the template supplies machine, process
-  and filament settings (no `--load-settings`/`--load-filaments`), the stl is
-  added to it and arranged. Scratch output goes in
+  command is `<cmd> --allow-newer-file --arrange 1 --slice 0 --export-3mf
+  <scratch>/output.gcode.3mf [--datadir D] <scratch>/job.3mf`. `job.3mf` is
+  built first by `threemf.build_job_project`: the template's settings files
+  with the stl on the plate as one object, laid out as OrcaSlicer saves a
+  one-stl project (mesh in `3D/Objects/object_1.model`, component object 2,
+  `model_settings.config` part and plate instance). Orca's CLI throws -6 "The
+  supplied file couldn't be read because it's empty" for a 3mf with no
+  objects, so the (stripped, empty-plate) template can't be passed with the
+  stl as a second file. `read_stl` reads binary and ASCII stl, merging equal
+  corners. The template supplies all settings (no
+  `--load-settings`/`--load-filaments`).
+  `--allow-newer-file` (OrcaSlicer 2.1+) skips Orca's version check, which
+  rejects (-24) any project newer than itself and judges a Bambu Studio project
+  by Bambu's `02.xx` version, so Bambu Studio and newer-Orca templates slice;
+  an older Orca fails with -2 "Invalid option". Scratch output goes in
   `MEDIA_ROOT/slicing_tmp` (not `/tmp`) because the Flatpak sandbox has a
   private `/tmp`; the sandbox needs `flatpak override --filesystem=` for
   `MEDIA_ROOT` only (templates live there too). Raises `SlicerNotConfigured` if
   the job has no template, the template file is missing, or the command isn't found, `SlicingFailed` (with captured
   stderr) on non-zero exit/timeout/no `.3mf` output — both caught by the
-  slice worker and stored in `slicing_error`. In production use.
+  slice worker and stored in `slicing_error`. Slicing is in production use;
+  the `job.3mf` step is not yet run on the site Pi.
 - Public **`/queue/`** page (`jobs` app; any logged-in Student, not just
   admins) lists `queued`/`working` jobs — attachment name, username, status.
 - Staff see a **Plate cleared, release next** button on `/queue/`. With a
@@ -275,7 +291,10 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   a Retry. `ORCA_SLICER_TEMPLATE` / `ORCA_SLICER_SETTINGS` /
   `ORCA_SLICER_FILAMENTS` in an old `.env` are ignored.
 - Template slicing (`--arrange 1`, template before the stl) has not been run
-  on the real site Pi yet; check one job end to end. The preset names read
+  on the real site Pi yet; check one job end to end, with a template from
+  Bambu Studio and one from OrcaSlicer (`--allow-newer-file` and the
+  built `job.3mf` are checked against Orca's source only).
+  Templates uploaded before stripping keep whatever was on their plate. The preset names read
   from a template (`printer_settings_id`, `print_settings_id`,
   `filament_settings_id` in `Metadata/project_settings.config`) have not been
   checked against a real OrcaSlicer project file either.

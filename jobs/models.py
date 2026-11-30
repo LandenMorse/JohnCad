@@ -1,13 +1,15 @@
 import hashlib
+import os
 import secrets
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.core.validators import FileExtensionValidator, RegexValidator
 from django.db import models
 from django.db.models import Q
 
-from .threemf import Presets, read_presets, validate_slicer_template
+from .threemf import Presets, read_presets, strip_models, validate_slicer_template
 
 
 def job_sliced_file_upload_path(instance, filename):
@@ -28,7 +30,9 @@ class SlicerTemplate(models.Model):
     teacher approving a job picks one of the printer's templates.
 
     The file is never replaced once uploaded (upload a new template instead),
-    so the presets read from it at upload stay true.
+    so the presets read from it at upload stay true. What is stored is the
+    upload without its models (`strip_models`), so a project saved with
+    something on its plate is fine.
     """
     name = models.CharField(
         max_length=100, unique=True,
@@ -39,9 +43,9 @@ class SlicerTemplate(models.Model):
         upload_to='slicer_templates/',
         validators=[FileExtensionValidator(allowed_extensions=['3mf']), validate_slicer_template],
         help_text=(
-            'An OrcaSlicer project saved with File > Save Project As. Anything '
-            'left on its plate is printed with every job, so save it with an '
-            'empty plate.'
+            'An OrcaSlicer or Bambu Studio project (.3mf) with the printer, '
+            'filament and process you want. Anything on its plate is removed; '
+            'only the settings are kept.'
         ),
     )
     # Read from the file when it is uploaded; shown to teachers so they can
@@ -79,6 +83,11 @@ class SlicerTemplate(models.Model):
                 # Validation is the field validator's job (forms run it);
                 # a file that can't be read just has no presets to show.
                 presets = Presets()
+            else:
+                if not self.file._committed:
+                    # A new upload: store it without whatever was on its plate.
+                    name = os.path.basename(self.file.name)
+                    self.file = ContentFile(strip_models(self.file), name=name)
             self.machine_preset = presets.machine
             self.process_preset = presets.process
             self.filament_presets = list(presets.filaments)

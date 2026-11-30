@@ -43,6 +43,13 @@ PROJECT_SETTINGS = {
 
 SAVED_WITH = 'OrcaSlicer-2.5.1'
 
+# The smallest .stl the slicer accepts: one triangle.
+TRIANGLE_STL = (
+    b'solid x\n facet normal 0 0 1\n  outer loop\n'
+    b'   vertex 0 0 0\n   vertex 10 0 0\n   vertex 0 10 0\n'
+    b'  endloop\n endfacet\nendsolid x\n'
+)
+
 
 def template_3mf(project_settings=PROJECT_SETTINGS, name='template.3mf', saved_with=SAVED_WITH):
     """An upload that looks like an OrcaSlicer project: a zip with the
@@ -71,7 +78,7 @@ class ReviewTestBase(TestCase):
         cls.attachment = Attachment.objects.create(
             user=cls.student,
             name='part',
-            file=SimpleUploadedFile('part.stl', b'solid x'),
+            file=SimpleUploadedFile('part.stl', TRIANGLE_STL),
         )
         cls.classroom = Classroom.objects.create(name='Period 1')
         cls.classroom.teachers.add(cls.teacher)
@@ -79,7 +86,8 @@ class ReviewTestBase(TestCase):
 
     def make_job(self, **kwargs):
         kwargs.setdefault('classroom', self.classroom)
-        return Job.objects.create(user=self.student, attachment=self.attachment, **kwargs)
+        kwargs.setdefault('attachment', self.attachment)
+        return Job.objects.create(user=self.student, **kwargs)
 
     def make_printer(self, name='X1C', bambuddy_printer_id=1, templates=None, **kwargs):
         """A printer offering `templates` (default: the Standard one); the
@@ -798,22 +806,54 @@ class SlicingOutputTests(ReviewTestBase):
             slice_to_3mf(job)
         command = commands[0]
         export = command[command.index('--export-3mf') + 1]
-        self.assertEqual(command[:6], ['orca', '--arrange', '1', '--slice', '0', '--export-3mf'])
+        self.assertEqual(command[:7], [
+            'orca', '--allow-newer-file', '--arrange', '1', '--slice', '0', '--export-3mf',
+        ])
         self.assertTrue(os.path.isabs(export) and export.endswith('.gcode.3mf'))
-        # The template comes right before the .stl, which is last.
-        self.assertEqual(command[-2:], [self.template.file.path, job.attachment.file.path])
+        # One project is sliced: the template with the .stl in it, built next
+        # to the output.
+        self.assertEqual(command[-1], str(Path(export).parent / 'job.3mf'))
+        self.assertNotIn(self.template.file.path, command)
+        self.assertNotIn(job.attachment.file.path, command)
         # Presets are no longer loaded one by one: the template holds them.
         self.assertNotIn('--load-settings', command)
         self.assertNotIn('--load-filaments', command)
 
     @override_settings(ORCA_SLICER_CMD='orca', ORCA_SLICER_DATADIR='/orca/data')
-    def test_datadir_goes_before_the_template(self):
+    def test_datadir_goes_before_the_project(self):
         commands = []
         with mock.patch('jobs.slicing.subprocess.run', side_effect=fake_orca(commands)):
             slice_to_3mf(self.make_job(status=Job.Status.APPROVED, template=self.template))
         command = commands[0]
         self.assertEqual(command[command.index('--datadir') + 1], '/orca/data')
-        self.assertLess(command.index('--datadir'), command.index(self.template.file.path))
+        self.assertEqual(command.index('--datadir'), len(command) - 3)
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_the_project_is_the_template_with_the_stl_in_it(self):
+        projects = []
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=fake_orca([], projects)):
+            slice_to_3mf(self.make_job(status=Job.Status.APPROVED, template=self.template))
+        project = projects[0]
+        self.assertEqual(
+            json.loads(project['Metadata/project_settings.config']), PROJECT_SETTINGS)
+        self.assertIn('<item objectid="2"', project['3D/3dmodel.model'].decode())
+        self.assertIn(b'value="part"', project['Metadata/model_settings.config'])
+        # The triangle, moved to be around its own middle.
+        mesh = project['3D/Objects/object_1.model'].decode()
+        self.assertIn('<vertex x="-5" y="-5" z="0"/>', mesh)
+        self.assertIn('<triangle v1="0" v2="1" v3="2"/>', mesh)
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_an_unreadable_stl_fails_without_running_orca(self):
+        empty = Attachment.objects.create(
+            user=self.student, name='empty',
+            file=SimpleUploadedFile('empty.stl', b'solid nothing\nendsolid\n'),
+        )
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template, attachment=empty)
+        with mock.patch('jobs.slicing.subprocess.run') as run:
+            with self.assertRaisesMessage(SlicingFailed, 'no triangles'):
+                slice_to_3mf(job)
+        run.assert_not_called()
 
     @override_settings(ORCA_SLICER_CMD='orca')
     def test_newer_template_error_explains_what_to_do(self):
@@ -859,10 +899,14 @@ class SlicingOutputTests(ReviewTestBase):
                 slice_to_3mf(job)
 
 
-def fake_orca(outputs):
-    """subprocess.run stand-in that records the command and writes a .3mf."""
+def fake_orca(outputs, projects=None):
+    """subprocess.run stand-in that records the command and writes a .3mf.
+    The project it was given (the last argument) is read into `projects`."""
     def run(command, **kwargs):
         outputs.append(command)
+        if projects is not None:
+            with zipfile.ZipFile(command[-1]) as project:
+                projects.append({name: project.read(name) for name in project.namelist()})
         Path(command[command.index('--export-3mf') + 1]).write_bytes(b'3mf')
         return mock.Mock(returncode=0, stdout='', stderr='')
     return run
@@ -1000,10 +1044,16 @@ class TemplateSlicingTests(ReviewTestBase):
         return commands[0]
 
     def test_slices_into_the_jobs_template(self):
-        other = SlicerTemplate.objects.create(name='Other', file=template_3mf())
+        other_settings = {**PROJECT_SETTINGS, 'print_settings_id': '0.12mm Fine'}
+        other = SlicerTemplate.objects.create(name='Other', file=template_3mf(other_settings))
+        projects = []
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=fake_orca([], projects)):
+            slice_to_3mf(self.make_job(status=Job.Status.APPROVED, template=other))
+        self.assertEqual(
+            json.loads(projects[0]['Metadata/project_settings.config']), other_settings)
+        # Built in the scratch dir under MEDIA_ROOT, which the Flatpak can read.
         command = self.slice(self.make_job(status=Job.Status.APPROVED, template=other))
-        self.assertEqual(command[-2], other.file.path)
-        self.assertTrue(command[-2].startswith(str(settings.MEDIA_ROOT)))
+        self.assertTrue(command[-1].startswith(str(settings.MEDIA_ROOT)))
 
     def test_job_without_a_template_is_not_configured(self):
         job = self.make_job(status=Job.Status.APPROVED)

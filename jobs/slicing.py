@@ -7,6 +7,7 @@ from django.conf import settings
 from django.core.files import File
 
 from .models import Job
+from .threemf import BadModel, build_job_project
 
 
 class SlicerNotConfigured(NotImplementedError):
@@ -20,7 +21,13 @@ class SlicingFailed(Exception):
 # What OrcaSlicer's CLI exit codes mean (CLI_* in OrcaSlicer's
 # src/libslic3r/Utils.hpp), for the ones a template or a model can cause.
 EXIT_REASONS = {
+    -2: (
+        'it did not accept the command. If its output says "Invalid option '
+        '--allow-newer-file", OrcaSlicer on the site Pi is older than 2.1: update it '
+        '(flatpak update com.orcaslicer.OrcaSlicer)'
+    ),
     -3: 'a file it was given could not be found',
+    -6: 'it could not read the project file (the template with the model in it)',
     -15: 'the template asks to change the printer, which the command line cannot do',
     -16: "the template's printer is not supported by this OrcaSlicer",
     -17: "the template's process settings do not suit its printer",
@@ -100,11 +107,14 @@ def slice_to_3mf(job):
     Slice job.attachment's .stl via the OrcaSlicer CLI into a .gcode.3mf and
     attach it to job.sliced_file.
 
-    The command is
-    `<ORCA_SLICER_CMD> --arrange 1 --slice 0 --export-3mf <output> <template.3mf> <stl>`:
-    the template .3mf (job.template, see `template_path_for`) supplies the
-    machine, process and filament settings, the .stl is added to it and
-    arranged on the plate.
+    The template .3mf (job.template, see `template_path_for`) supplies the
+    machine, process and filament settings. OrcaSlicer won't load a project
+    with nothing on its plate (exit -6, "the supplied file couldn't be read
+    because it's empty"), and templates are stored that way, so the .stl is
+    put into a copy of the template first (`threemf.build_job_project`) and
+    that one project is sliced:
+    `<ORCA_SLICER_CMD> --allow-newer-file --arrange 1 --slice 0 --export-3mf
+    <output> <job.3mf>`.
 
     On success, advances job.status to Job.Status.QUEUED and saves -- the
     slice and dispatch workers rely on that contract.
@@ -125,15 +135,28 @@ def slice_to_3mf(job):
     scratch_root.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=scratch_root) as tmp_dir:
+        project = Path(tmp_dir) / 'job.3mf'
+        try:
+            with open(template, 'rb') as template_file:
+                build_job_project(
+                    template_file, Path(stl_path).read_bytes(), job.attachment.name, project)
+        except BadModel as exc:
+            raise SlicingFailed(str(exc)) from exc
+
         command = base_command + [
+            # Slice templates saved by a newer OrcaSlicer or by Bambu Studio:
+            # without it OrcaSlicer refuses (exit -24) any project whose
+            # version is above its own, and judges a Bambu Studio project by
+            # Bambu's version number (02.xx), which is above most OrcaSlicer
+            # 2.x. Needs OrcaSlicer 2.1 or newer.
+            '--allow-newer-file',
             '--arrange', '1',
             '--slice', '0',
             '--export-3mf', str(Path(tmp_dir) / OUTPUT_NAME),
         ]
         if settings.ORCA_SLICER_DATADIR:
             command += ['--datadir', settings.ORCA_SLICER_DATADIR]
-        # The template goes before the .stl; Orca loads both into one plate.
-        command += [template, stl_path]
+        command.append(str(project))
 
         try:
             result = subprocess.run(
@@ -160,7 +183,7 @@ def slice_to_3mf(job):
         # Prefer the requested name, but accept whatever .3mf Orca wrote.
         output = Path(tmp_dir) / OUTPUT_NAME
         if not output.exists():
-            found = sorted(Path(tmp_dir).glob('*.3mf'))
+            found = sorted(p for p in Path(tmp_dir).glob('*.3mf') if p != project)
             if not found:
                 raise SlicingFailed('OrcaSlicer exited successfully but produced no .3mf file.')
             output = found[0]

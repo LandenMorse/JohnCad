@@ -216,16 +216,21 @@ on the site's **Printers** page (see [Slicer templates](#slicer-templates)).
 They are stored in `private_media/slicer_templates/`, which the setup script
 already lets the OrcaSlicer sandbox read, and which the backups include.
 
-Smoke-test slicing before relying on it. This is the command JohnCad runs:
+Smoke-test slicing before relying on it. OrcaSlicer won't load a template on
+its own (it has nothing on its plate), so for each job JohnCad first puts the
+`.stl` into a copy of the template; the script below builds that same project.
+Then this is the command JohnCad runs:
 
 ```bash
 mkdir -p private_media/slicing_tmp
+.venv/bin/python scripts/strip_3mf.py private_media/slicer_templates/your_template.3mf \
+  --stl some_model.stl -o private_media/slicing_tmp/job.3mf
 flatpak run com.orcaslicer.OrcaSlicer \
+  --allow-newer-file \
   --arrange 1 \
   --slice 0 \
   --export-3mf "$PWD/private_media/slicing_tmp/output.gcode.3mf" \
-  "$PWD/private_media/slicer_templates/your_template.3mf" \
-  some_model.stl
+  "$PWD/private_media/slicing_tmp/job.3mf"
 ```
 
 It should write `output.gcode.3mf`, the file JohnCad sends to Bambuddy. If it
@@ -319,14 +324,20 @@ flatpak override --user --filesystem=/path/to/JohnCad/private_media com.orcaslic
 
 ### Slicer templates
 
-A slicer template is an OrcaSlicer project (`.3mf`) saved with the printer,
-filament and process settings you want. JohnCad adds the Student's `.stl` to
-it, arranges it and slices, so the template decides everything about how the
-job prints. There are no preset files, paths or `.env` settings to maintain.
+A slicer template is an OrcaSlicer or Bambu Studio project (`.3mf`) saved with
+the printer, filament and process settings you want. JohnCad adds the
+Student's `.stl` to it, arranges it and slices, so the template decides
+everything about how the job prints. There are no preset files, paths or
+`.env` settings to maintain.
 
-To make one: in OrcaSlicer choose the printer, filament and process, clear
-the plate (anything left on it is printed with every job), and use
-**File > Save Project As**. Then on the site's **Printers** page:
+To make one: in OrcaSlicer or Bambu Studio choose the printer, filament and
+process, and use **File > Save Project As**. Any version works: JohnCad slices
+with `--allow-newer-file`, so a project saved by Bambu Studio or by a newer
+OrcaSlicer than the one on the site Pi is still sliced (settings the Pi's
+OrcaSlicer doesn't know are ignored). What's on the plate doesn't matter
+either: on upload JohnCad removes every model and keeps only the settings
+(`scripts/strip_3mf.py` does the same to files on your own computer). Then on
+the site's **Printers** page:
 
 1. **Upload a template**: give it a name teachers will recognise (for example
    "X1C PLA 0.2mm") and tick the printers it is for. The page shows the
@@ -595,10 +606,13 @@ one atomically, and calls `slice_to_3mf`. Failures are stored on the job, so
 a failing job isn't retried in a loop until a teacher clicks Retry. Claims left
 by a crashed worker are released after `ORCA_SLICER_TIMEOUT` + 60s.
 
-`slice_to_3mf(job)` invokes OrcaSlicer as a subprocess
-(`<ORCA_SLICER_CMD> --arrange 1 --slice 0 --export-3mf <tmp>/output.gcode.3mf
-[--datadir <dir>] <template.3mf> <stl>`), so the `.stl` is added to the
-template, arranged, sliced with the template's settings, and the generated
+`slice_to_3mf(job)` first writes `<tmp>/job.3mf`: the template's settings with
+the job's `.stl` on the plate (`jobs/threemf.py` `build_job_project`;
+OrcaSlicer's command line refuses a project with an empty plate, which is how
+templates are stored). It then invokes OrcaSlicer as a subprocess
+(`<ORCA_SLICER_CMD> --allow-newer-file --arrange 1 --slice 0 --export-3mf
+<tmp>/output.gcode.3mf [--datadir <dir>] <tmp>/job.3mf`), so the model is
+arranged and sliced with the template's settings, and the generated
 `.gcode.3mf` is saved into `job.sliced_file`. The job then advances to
 `queued`. The template is the job's `SlicerTemplate` file; a job without one
 stops in `approved` with the reason in `slicing_error`. No shell interpolation (`shell=True`) is used. Configurable via
