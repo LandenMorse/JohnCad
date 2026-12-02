@@ -83,6 +83,16 @@ def describe_failure(result, template):
 # .gcode.3mf, not bare G-code.
 OUTPUT_NAME = 'output.gcode.3mf'
 
+# What OrcaSlicer says (exit -100) when a model only touches the bed at a
+# point or an edge, as it was exported: "One object has an empty first layer
+# and can't be printed. Please Cut the bottom or enable supports."
+EMPTY_FIRST_LAYER = 'empty first layer'
+
+
+def _has_empty_first_layer(result):
+    output = f'{result.stdout or ""}\n{result.stderr or ""}'.lower()
+    return EMPTY_FIRST_LAYER in output
+
 
 def template_path_for(job):
     """Path of the template .3mf to slice `job` into: the SlicerTemplate the
@@ -116,6 +126,10 @@ def slice_to_3mf(job):
     `<ORCA_SLICER_CMD> --allow-newer-file --arrange 1 --slice 0 --export-3mf
     <output> <job.3mf>`.
 
+    The model is sliced the way the student exported it. Only if OrcaSlicer
+    then finds an empty first layer is it sliced again with `--orient 1`,
+    which turns the model onto its flattest side (and back onto the bed).
+
     On success, advances job.status to Job.Status.QUEUED and saves -- the
     slice and dispatch workers rely on that contract.
 
@@ -143,7 +157,7 @@ def slice_to_3mf(job):
         except BadModel as exc:
             raise SlicingFailed(str(exc)) from exc
 
-        command = base_command + [
+        options = [
             # Slice templates saved by a newer OrcaSlicer or by Bambu Studio:
             # without it OrcaSlicer refuses (exit -24) any project whose
             # version is above its own, and judges a Bambu Studio project by
@@ -155,30 +169,25 @@ def slice_to_3mf(job):
             '--export-3mf', str(Path(tmp_dir) / OUTPUT_NAME),
         ]
         if settings.ORCA_SLICER_DATADIR:
-            command += ['--datadir', settings.ORCA_SLICER_DATADIR]
-        command.append(str(project))
+            options += ['--datadir', settings.ORCA_SLICER_DATADIR]
 
-        try:
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=settings.ORCA_SLICER_TIMEOUT,
-                # Anything else Orca writes lands in the scratch dir and is
-                # removed with it.
-                cwd=tmp_dir,
+        result = _run_orca(base_command + options + [str(project)], base_command, tmp_dir)
+        if result.returncode != 0 and _has_empty_first_layer(result):
+            # Orient runs before arranging, so the turned model is still
+            # put in the middle of the plate.
+            result = _run_orca(
+                base_command + ['--orient', '1'] + options + [str(project)],
+                base_command, tmp_dir,
             )
-        except FileNotFoundError as exc:
-            raise SlicerNotConfigured(
-                f'OrcaSlicer command "{base_command[0]}" not found on PATH.'
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise SlicingFailed(
-                f'Slicing timed out after {settings.ORCA_SLICER_TIMEOUT}s.'
-            ) from exc
-
         if result.returncode != 0:
-            raise SlicingFailed(describe_failure(result, job.template))
+            message = describe_failure(result, job.template)
+            if _has_empty_first_layer(result):
+                message = (
+                    'The model has no flat side to stand on, even after OrcaSlicer '
+                    'turned it: turn on supports in the template, or ask the student to '
+                    'flatten the bottom.\n' + message
+                )
+            raise SlicingFailed(message)
 
         # Prefer the requested name, but accept whatever .3mf Orca wrote.
         output = Path(tmp_dir) / OUTPUT_NAME
@@ -193,3 +202,24 @@ def slice_to_3mf(job):
 
     job.status = Job.Status.QUEUED
     job.save(update_fields=['sliced_file', 'status'])
+
+
+def _run_orca(command, base_command, tmp_dir):
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=settings.ORCA_SLICER_TIMEOUT,
+            # Anything else Orca writes lands in the scratch dir and is
+            # removed with it.
+            cwd=tmp_dir,
+        )
+    except FileNotFoundError as exc:
+        raise SlicerNotConfigured(
+            f'OrcaSlicer command "{base_command[0]}" not found on PATH.'
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SlicingFailed(
+            f'Slicing timed out after {settings.ORCA_SLICER_TIMEOUT}s.'
+        ) from exc

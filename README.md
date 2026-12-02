@@ -614,7 +614,10 @@ templates are stored). It then invokes OrcaSlicer as a subprocess
 <tmp>/output.gcode.3mf [--datadir <dir>] <tmp>/job.3mf`), so the model is
 arranged and sliced with the template's settings, and the generated
 `.gcode.3mf` is saved into `job.sliced_file`. The job then advances to
-`queued`. The template is the job's `SlicerTemplate` file; a job without one
+`queued`. The model is sliced the way the student exported it, unless
+OrcaSlicer finds "an empty first layer" (the model touches the bed only at a
+point or an edge): then it is sliced once more with `--orient 1`, which turns
+it onto its flattest side. The template is the job's `SlicerTemplate` file; a job without one
 stops in `approved` with the reason in `slicing_error`. No shell interpolation (`shell=True`) is used. Configurable via
 the `ORCA_SLICER_*` env vars above.
 

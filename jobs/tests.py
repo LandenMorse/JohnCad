@@ -859,6 +859,57 @@ class SlicingOutputTests(ReviewTestBase):
         self.assertIn('<vertex x="-5" y="-5" z="0"/>', mesh)
         self.assertIn('<triangle v1="0" v2="1" v3="2"/>', mesh)
 
+    def orca_that_fails_flat(self, commands, fail_with_orient=False):
+        """Orca that reports an empty first layer, unless told to orient."""
+        empty_first_layer = (
+            "AJ Belt: One object has an empty first layer and can't be printed. "
+            'Please Cut the bottom or enable supports.'
+        )
+        sliced = fake_orca(commands)
+
+        def run(command, **kwargs):
+            if '--orient' not in command or fail_with_orient:
+                commands.append(command)
+                return mock.Mock(returncode=156, stdout=empty_first_layer, stderr='')
+            return sliced(command, **kwargs)
+        return run
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_an_empty_first_layer_is_sliced_again_oriented(self):
+        commands = []
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template)
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=self.orca_that_fails_flat(commands)):
+            slice_to_3mf(job)
+        self.assertEqual(job.status, Job.Status.QUEUED)
+        self.assertEqual(len(commands), 2)
+        self.assertNotIn('--orient', commands[0])
+        orient = commands[1].index('--orient')
+        self.assertEqual(commands[1][orient + 1], '1')
+        self.assertEqual(commands[1][-1], commands[0][-1])
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_other_failures_are_not_sliced_again(self):
+        result = mock.Mock(returncode=156, stdout='Nothing to be sliced', stderr='')
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template)
+        with mock.patch('jobs.slicing.subprocess.run', return_value=result) as run:
+            with self.assertRaises(SlicingFailed):
+                slice_to_3mf(job)
+        self.assertEqual(run.call_count, 1)
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_an_empty_first_layer_after_orienting_says_what_to_do(self):
+        commands = []
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template)
+        fails = self.orca_that_fails_flat(commands, fail_with_orient=True)
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=fails):
+            with self.assertRaises(SlicingFailed) as caught:
+                slice_to_3mf(job)
+        self.assertEqual(len(commands), 2)
+        message = str(caught.exception)
+        self.assertTrue(message.startswith('The model has no flat side to stand on'))
+        self.assertIn('turn on supports in the template', message)
+        self.assertIn('slicing failed', message)
+
     @override_settings(ORCA_SLICER_CMD='orca')
     def test_an_unreadable_stl_fails_without_running_orca(self):
         empty = Attachment.objects.create(

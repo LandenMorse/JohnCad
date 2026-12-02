@@ -144,7 +144,11 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   `ORCA_SLICER_DATADIR`, `ORCA_SLICER_TIMEOUT` (300s); the template is
   `job.template.file` (`template_path_for`), never a setting. The
   command is `<cmd> --allow-newer-file --arrange 1 --slice 0 --export-3mf
-  <scratch>/output.gcode.3mf [--datadir D] <scratch>/job.3mf`. `job.3mf` is
+  <scratch>/output.gcode.3mf [--datadir D] <scratch>/job.3mf`. The model is
+  sliced as the student exported it; only if Orca reports an "empty first
+  layer" (it touches the bed at a point or edge) is it sliced again with
+  `--orient 1` (Orca's auto-orient, which runs before arranging and puts it
+  back on the bed). `job.3mf` is
   built first by `threemf.build_job_project`: the template's settings files
   with the stl on the plate as one object, laid out as OrcaSlicer saves a
   one-stl project (mesh in `3D/Objects/object_1.model`, component object 2,
@@ -294,6 +298,9 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   on the real site Pi yet; check one job end to end, with a template from
   Bambu Studio and one from OrcaSlicer (`--allow-newer-file` and the
   built `job.3mf` are checked against Orca's source only).
+  The `--orient 1` retry on "empty first layer" is checked against Orca's
+  main-branch source only; run it once on the site Pi with a model that hits
+  it.
   Templates uploaded before stripping keep whatever was on their plate. The preset names read
   from a template (`printer_settings_id`, `print_settings_id`,
   `filament_settings_id` in `Metadata/project_settings.config`) have not been
