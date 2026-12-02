@@ -7,6 +7,7 @@ from django.conf import settings
 from django.core.files import File
 
 from .models import Job
+from .threemf import BadModel, build_job_project
 
 
 class SlicerNotConfigured(NotImplementedError):
@@ -20,7 +21,13 @@ class SlicingFailed(Exception):
 # What OrcaSlicer's CLI exit codes mean (CLI_* in OrcaSlicer's
 # src/libslic3r/Utils.hpp), for the ones a template or a model can cause.
 EXIT_REASONS = {
+    -2: (
+        'it did not accept the command. If its output says "Invalid option '
+        '--allow-newer-file", OrcaSlicer on the site Pi is older than 2.1: update it '
+        '(flatpak update com.orcaslicer.OrcaSlicer)'
+    ),
     -3: 'a file it was given could not be found',
+    -6: 'it could not read the project file (the template with the model in it)',
     -15: 'the template asks to change the printer, which the command line cannot do',
     -16: "the template's printer is not supported by this OrcaSlicer",
     -17: "the template's process settings do not suit its printer",
@@ -76,6 +83,16 @@ def describe_failure(result, template):
 # .gcode.3mf, not bare G-code.
 OUTPUT_NAME = 'output.gcode.3mf'
 
+# What OrcaSlicer says (exit -100) when a model only touches the bed at a
+# point or an edge, as it was exported: "One object has an empty first layer
+# and can't be printed. Please Cut the bottom or enable supports."
+EMPTY_FIRST_LAYER = 'empty first layer'
+
+
+def _has_empty_first_layer(result):
+    output = f'{result.stdout or ""}\n{result.stderr or ""}'.lower()
+    return EMPTY_FIRST_LAYER in output
+
 
 def template_path_for(job):
     """Path of the template .3mf to slice `job` into: the SlicerTemplate the
@@ -100,11 +117,18 @@ def slice_to_3mf(job):
     Slice job.attachment's .stl via the OrcaSlicer CLI into a .gcode.3mf and
     attach it to job.sliced_file.
 
-    The command is
-    `<ORCA_SLICER_CMD> --arrange 1 --slice 0 --export-3mf <output> <template.3mf> <stl>`:
-    the template .3mf (job.template, see `template_path_for`) supplies the
-    machine, process and filament settings, the .stl is added to it and
-    arranged on the plate.
+    The template .3mf (job.template, see `template_path_for`) supplies the
+    machine, process and filament settings. OrcaSlicer won't load a project
+    with nothing on its plate (exit -6, "the supplied file couldn't be read
+    because it's empty"), and templates are stored that way, so the .stl is
+    put into a copy of the template first (`threemf.build_job_project`) and
+    that one project is sliced:
+    `<ORCA_SLICER_CMD> --allow-newer-file --arrange 1 --slice 0 --export-3mf
+    <output> <job.3mf>`.
+
+    The model is sliced the way the student exported it. Only if OrcaSlicer
+    then finds an empty first layer is it sliced again with `--orient 1`,
+    which turns the model onto its flattest side (and back onto the bed).
 
     On success, advances job.status to Job.Status.QUEUED and saves -- the
     slice and dispatch workers rely on that contract.
@@ -125,42 +149,50 @@ def slice_to_3mf(job):
     scratch_root.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=scratch_root) as tmp_dir:
-        command = base_command + [
+        project = Path(tmp_dir) / 'job.3mf'
+        try:
+            with open(template, 'rb') as template_file:
+                build_job_project(
+                    template_file, Path(stl_path).read_bytes(), job.attachment.name, project)
+        except BadModel as exc:
+            raise SlicingFailed(str(exc)) from exc
+
+        options = [
+            # Slice templates saved by a newer OrcaSlicer or by Bambu Studio:
+            # without it OrcaSlicer refuses (exit -24) any project whose
+            # version is above its own, and judges a Bambu Studio project by
+            # Bambu's version number (02.xx), which is above most OrcaSlicer
+            # 2.x. Needs OrcaSlicer 2.1 or newer.
+            '--allow-newer-file',
             '--arrange', '1',
             '--slice', '0',
             '--export-3mf', str(Path(tmp_dir) / OUTPUT_NAME),
         ]
         if settings.ORCA_SLICER_DATADIR:
-            command += ['--datadir', settings.ORCA_SLICER_DATADIR]
-        # The template goes before the .stl; Orca loads both into one plate.
-        command += [template, stl_path]
+            options += ['--datadir', settings.ORCA_SLICER_DATADIR]
 
-        try:
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=settings.ORCA_SLICER_TIMEOUT,
-                # Anything else Orca writes lands in the scratch dir and is
-                # removed with it.
-                cwd=tmp_dir,
+        result = _run_orca(base_command + options + [str(project)], base_command, tmp_dir)
+        if result.returncode != 0 and _has_empty_first_layer(result):
+            # Orient runs before arranging, so the turned model is still
+            # put in the middle of the plate.
+            result = _run_orca(
+                base_command + ['--orient', '1'] + options + [str(project)],
+                base_command, tmp_dir,
             )
-        except FileNotFoundError as exc:
-            raise SlicerNotConfigured(
-                f'OrcaSlicer command "{base_command[0]}" not found on PATH.'
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise SlicingFailed(
-                f'Slicing timed out after {settings.ORCA_SLICER_TIMEOUT}s.'
-            ) from exc
-
         if result.returncode != 0:
-            raise SlicingFailed(describe_failure(result, job.template))
+            message = describe_failure(result, job.template)
+            if _has_empty_first_layer(result):
+                message = (
+                    'The model has no flat side to stand on, even after OrcaSlicer '
+                    'turned it: turn on supports in the template, or ask the student to '
+                    'flatten the bottom.\n' + message
+                )
+            raise SlicingFailed(message)
 
         # Prefer the requested name, but accept whatever .3mf Orca wrote.
         output = Path(tmp_dir) / OUTPUT_NAME
         if not output.exists():
-            found = sorted(Path(tmp_dir).glob('*.3mf'))
+            found = sorted(p for p in Path(tmp_dir).glob('*.3mf') if p != project)
             if not found:
                 raise SlicingFailed('OrcaSlicer exited successfully but produced no .3mf file.')
             output = found[0]
@@ -170,3 +202,24 @@ def slice_to_3mf(job):
 
     job.status = Job.Status.QUEUED
     job.save(update_fields=['sliced_file', 'status'])
+
+
+def _run_orca(command, base_command, tmp_dir):
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=settings.ORCA_SLICER_TIMEOUT,
+            # Anything else Orca writes lands in the scratch dir and is
+            # removed with it.
+            cwd=tmp_dir,
+        )
+    except FileNotFoundError as exc:
+        raise SlicerNotConfigured(
+            f'OrcaSlicer command "{base_command[0]}" not found on PATH.'
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SlicingFailed(
+            f'Slicing timed out after {settings.ORCA_SLICER_TIMEOUT}s.'
+        ) from exc

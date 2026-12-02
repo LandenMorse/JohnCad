@@ -1,8 +1,11 @@
 """The /printers/ pages: the printer grid, managing one printer, the slicer
 template library, and the "add printer" tickets the print agent carries out
 (jobs/printer_tickets.py)."""
+import io
 import json
 import os
+import struct
+import zipfile
 from datetime import timedelta
 from unittest import skipIf
 
@@ -18,8 +21,10 @@ from . import printer_tickets
 from .forms import AddPrinterTicketForm, PrinterForm, SlicerTemplateForm
 from .models import AddPrinterTicket, Job, Printer, PrinterAgent, SlicerTemplate
 from .services import delete_template
-from .tests import PROJECT_SETTINGS, ReviewTestBase, template_3mf
-from .threemf import MAX_TEMPLATE_BYTES, Presets, read_presets
+from .tests import PROJECT_SETTINGS, TRIANGLE_STL, ReviewTestBase, template_3mf
+from .threemf import (
+    MAX_TEMPLATE_BYTES, BadModel, Presets, read_presets, read_stl, strip_models,
+)
 
 Status = AddPrinterTicket.Status
 API = '/agent-api/v1/'
@@ -86,6 +91,91 @@ class TemplateFileTests(SimpleTestCase):
         with self.assertRaisesMessage(ValidationError, 'at most'):
             read_presets(upload)
 
+    def test_strip_models_keeps_only_the_settings(self):
+        upload = project_with_a_model()
+        stripped = zipfile.ZipFile(io.BytesIO(strip_models(upload)))
+        self.assertEqual(upload.tell(), 0)
+        self.assertEqual(sorted(stripped.namelist()), [
+            '3D/3dmodel.model',
+            'Metadata/filament_settings_1.config',
+            'Metadata/model_settings.config',
+            'Metadata/project_settings.config',
+            'Metadata/slice_info.config',
+            '[Content_Types].xml',
+            '_rels/.rels',
+        ])
+        self.assertEqual(
+            json.loads(stripped.read('Metadata/project_settings.config')), PROJECT_SETTINGS)
+        self.assertEqual(stripped.read('Metadata/filament_settings_1.config'), b'{"f": 1}')
+        model = stripped.read('3D/3dmodel.model').decode()
+        # Which program saved it is kept; the model and its details are not.
+        self.assertIn('<metadata name="Application">BambuStudio-02.08.01.55</metadata>', model)
+        self.assertIn('<metadata name="OrcaSlicer">2.5.1</metadata>', model)
+        self.assertNotIn('Benchy', model)
+        self.assertNotIn('<object', model)
+        self.assertNotIn('Benchy', stripped.read('Metadata/model_settings.config').decode())
+        # Still a template, with the same presets.
+        self.assertEqual(
+            read_presets(SimpleUploadedFile('t.3mf', strip_models(upload))),
+            read_presets(upload),
+        )
+
+
+class ReadStlTests(SimpleTestCase):
+    """jobs/threemf.py read_stl: the job's mesh, for build_job_project."""
+    # Two triangles sharing an edge, a degenerate one, as binary .stl.
+    CORNERS = [
+        (0, 0, 0), (10, 0, 0), (0, 10, 0),
+        (10, 0, 0), (10, 10, 0), (0, 10, 0),
+        (1, 1, 1), (1, 1, 1), (2, 2, 2),
+    ]
+
+    def binary(self, header=b'binary'):
+        triangles = [self.CORNERS[i:i + 3] for i in range(0, len(self.CORNERS), 3)]
+        return (header.ljust(80, b' ') + struct.pack('<I', len(triangles)) + b''.join(
+            struct.pack('<12f', 0, 0, 1, *(c for corner in t for c in corner)) + b'\0\0'
+            for t in triangles))
+
+    def test_binary_merges_shared_corners_and_drops_flat_triangles(self):
+        vertices, triangles = read_stl(self.binary())
+        self.assertEqual(vertices, [(0, 0, 0), (10, 0, 0), (0, 10, 0), (10, 10, 0)])
+        self.assertEqual(triangles, [(0, 1, 2), (1, 3, 2)])
+
+    def test_binary_whose_header_starts_with_solid(self):
+        self.assertEqual(len(read_stl(self.binary(b'solid by some exporter'))[1]), 2)
+
+    def test_ascii(self):
+        self.assertEqual(read_stl(TRIANGLE_STL), ([(0, 0, 0), (10, 0, 0), (0, 10, 0)], [(0, 1, 2)]))
+
+    def test_rejects_empty_and_broken_files(self):
+        for data in (b'', b'solid x\nendsolid x\n', b'solid\n vertex 1 2 nan\n vertex 1 2 3\n vertex 3 2 1\n'):
+            with self.subTest(data=data), self.assertRaises(BadModel):
+                read_stl(data)
+
+
+def project_with_a_model():
+    """A project as OrcaSlicer saves it with a model on the plate."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('3D/3dmodel.model', (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter">\n'
+            ' <metadata name="Application">BambuStudio-02.08.01.55</metadata>\n'
+            ' <metadata name="OrcaSlicer">2.5.1</metadata>\n'
+            ' <metadata name="Title">Benchy</metadata>\n'
+            ' <resources><object id="2"><components><component '
+            'p:path="/3D/Objects/benchy.model" objectid="1"/></components></object></resources>\n'
+            ' <build><item objectid="2"/></build>\n</model>'
+        ))
+        archive.writestr('3D/Objects/benchy.model', '<model>mesh</model>')
+        archive.writestr('3D/_rels/3dmodel.model.rels', '<Relationships/>')
+        archive.writestr('Metadata/plate_1.png', b'\x89PNG')
+        archive.writestr('Metadata/model_settings.config',
+                         '<config><object id="2"><metadata key="name" value="Benchy"/></object></config>')
+        archive.writestr('Metadata/project_settings.config', json.dumps(PROJECT_SETTINGS))
+        archive.writestr('Metadata/filament_settings_1.config', '{"f": 1}')
+        archive.writestr('Metadata/slice_info.config', '<config/>')
+    return SimpleUploadedFile('benchy.3mf', buffer.getvalue())
+
 
 class SlicerTemplateModelTests(PrinterTestBase):
     def test_presets_are_read_when_uploaded(self):
@@ -97,6 +187,16 @@ class SlicerTemplateModelTests(PrinterTestBase):
         )
         self.assertEqual(self.template.saved_with, 'OrcaSlicer-2.5.1')
         self.assertTrue(self.template.file.name.startswith('slicer_templates/'))
+
+    def test_the_stored_file_has_no_models(self):
+        template = SlicerTemplate.objects.create(name='Benchy', file=project_with_a_model())
+        self.assertTrue(template.file.name.startswith('slicer_templates/benchy'))
+        self.assertEqual(template.saved_with, 'BambuStudio-02.08.01.55')
+        with template.file.open('rb') as f:
+            names = zipfile.ZipFile(f).namelist()
+        self.assertIn('Metadata/project_settings.config', names)
+        self.assertNotIn('3D/Objects/benchy.model', names)
+        self.assertNotIn('Metadata/plate_1.png', names)
 
     def test_full_clean_rejects_a_bad_file_or_extension(self):
         for upload in (template_3mf(None), template_3mf(name='template.zip')):

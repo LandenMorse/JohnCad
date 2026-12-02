@@ -3,13 +3,18 @@
 A .3mf is a zip archive. One saved as a project by OrcaSlicer (or Bambu Studio)
 holds its machine, process and filament settings in
 `Metadata/project_settings.config`, a JSON object; that file is what makes a
-.3mf usable as a template. No Django models are imported here, so
-`jobs/models.py` can use this module.
+.3mf usable as a template. `strip_models` makes the settings-only copy that is
+stored, and `build_job_project` puts a job's .stl into it for slicing. No
+Django models are imported here, so `jobs/models.py` can use this module.
 """
+import io
 import json
+import math
 import re
+import struct
 import zipfile
 from typing import NamedTuple
+from xml.sax.saxutils import quoteattr
 
 from django.core.exceptions import ValidationError
 from django.template.defaultfilters import filesizeformat
@@ -108,3 +113,243 @@ def read_presets(file):
 def validate_slicer_template(file):
     """Model field validator: `file` must be an OrcaSlicer project .3mf."""
     read_presets(file)
+
+
+# What is kept from a template: its settings files, unchanged. Everything
+# else (meshes, thumbnails, plate previews, per-object settings) belongs to
+# whatever was on its plate.
+KEEP_MEMBER_RE = re.compile(r'^Metadata/(project_settings|slice_info|[a-z]+_settings_\d+)\.config$')
+# The model file's header lines that say which program and version saved it.
+KEEP_METADATA_RE = re.compile(
+    rb'<metadata\s+name="(?:Application|OrcaSlicer|BambuStudio:3mfVersion)"\s*>[^<]{0,100}</metadata>'
+)
+
+CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+    ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+    ' <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+    ' <Default Extension="png" ContentType="image/png"/>\n'
+    ' <Default Extension="gcode" ContentType="text/x.gcode"/>\n'
+    '</Types>\n'
+)
+RELS = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+    ' <Relationship Target="/{target}" Id="rel-1" '
+    'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+    '</Relationships>\n'
+)
+MODEL_HEADER = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<model unit="millimeter" xml:lang="en-US" '
+    'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+    'xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" '
+    'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" '
+    'requiredextensions="p">\n'
+)
+MODEL_SETTINGS = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<config>\n'
+    '{objects}'
+    '  <plate>\n'
+    '    <metadata key="plater_id" value="1"/>\n'
+    '    <metadata key="plater_name" value=""/>\n'
+    '    <metadata key="locked" value="false"/>\n'
+    '{instances}'
+    '  </plate>\n'
+    '</config>\n'
+)
+# Where build_job_project puts the job's mesh, as OrcaSlicer does.
+OBJECT_MEMBER = '3D/Objects/object_1.model'
+
+
+def _read_template(file):
+    """The parts of the project .3mf `file` that a template keeps: the
+    "saved by" metadata lines, the settings files as (name, bytes), and the
+    parsed project settings. `file` is left at its start."""
+    try:
+        file.seek(0)
+        with zipfile.ZipFile(file) as archive:
+            names = archive.namelist()
+            head = b''
+            if MODEL_MEMBER in names:
+                with archive.open(MODEL_MEMBER) as model:
+                    head = model.read(MODEL_HEAD_BYTES).split(b'<resources', 1)[0]
+            metadata = ''.join(
+                ' %s\n' % m.group(0).decode('utf-8', 'replace')
+                for m in KEEP_METADATA_RE.finditer(head)
+            )
+            members = [(name, archive.read(name)) for name in names if KEEP_MEMBER_RE.match(name)]
+    finally:
+        file.seek(0)
+    try:
+        settings = json.loads(dict(members).get(SETTINGS_MEMBER, b'{}'))
+    except ValueError:
+        settings = {}
+    return metadata, members, settings if isinstance(settings, dict) else {}
+
+
+def _write_project(out, metadata, members, resources='', build='', objects='',
+                   instances='', mesh=None):
+    """Write a project .3mf to `out` (a path or a binary file). `mesh` is the
+    text of OBJECT_MEMBER, if the project has an object."""
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as project:
+        project.writestr('[Content_Types].xml', CONTENT_TYPES)
+        project.writestr('_rels/.rels', RELS.format(target=MODEL_MEMBER))
+        project.writestr(MODEL_MEMBER, (
+            f'{MODEL_HEADER}{metadata}'
+            f' <resources>\n{resources} </resources>\n <build>\n{build} </build>\n</model>\n'
+        ))
+        project.writestr('Metadata/model_settings.config', MODEL_SETTINGS.format(
+            objects=objects, instances=instances))
+        if mesh is not None:
+            project.writestr('3D/_rels/3dmodel.model.rels', RELS.format(target=OBJECT_MEMBER))
+            project.writestr(OBJECT_MEMBER, mesh)
+        for name, data in members:
+            project.writestr(name, data)
+
+
+def strip_models(file):
+    """A settings-only copy (bytes) of the project .3mf `file`.
+
+    This is what is stored for a template: anything left on its plate would
+    otherwise be printed with every job, so the models, thumbnails and plate
+    previews are dropped and only the settings files are kept, unchanged. The
+    line saying which program saved the project is kept too, since OrcaSlicer
+    reads its settings differently for old projects. OrcaSlicer's command line
+    won't load a project with nothing in it, so jobs are sliced from
+    `build_job_project`, not from this. `file` must already have passed
+    `read_presets`; it is left at its start.
+    """
+    out = io.BytesIO()
+    metadata, members, _settings = _read_template(file)
+    _write_project(out, metadata, members)
+    return out.getvalue()
+
+
+class BadModel(ValueError):
+    pass
+
+
+STL_HEADER_BYTES = 84
+# One binary .stl triangle: normal (skipped), 3 corners, attribute (skipped).
+STL_TRIANGLE = struct.Struct('<12x9f2x')
+ASCII_VERTEX_RE = re.compile(rb'vertex\s+(\S+)\s+(\S+)\s+(\S+)')
+
+
+def read_stl(data):
+    """The mesh in the .stl `data` (bytes): a list of (x, y, z) vertices and
+    a list of (a, b, c) triangles indexing it. Repeated vertices are merged,
+    as OrcaSlicer does when it loads an .stl, and triangles with two equal
+    corners dropped. Raises BadModel."""
+    count = int.from_bytes(data[80:84], 'little') if len(data) >= STL_HEADER_BYTES else -1
+    binary_size = STL_HEADER_BYTES + count * STL_TRIANGLE.size
+    if count >= 0 and (len(data) == binary_size
+                       or (len(data) > binary_size and not data.lstrip().startswith(b'solid'))):
+        corners = [
+            corner
+            for values in STL_TRIANGLE.iter_unpack(data[STL_HEADER_BYTES:binary_size])
+            for corner in (values[0:3], values[3:6], values[6:9])
+        ]
+    else:
+        try:
+            corners = [tuple(map(float, m.groups())) for m in ASCII_VERTEX_RE.finditer(data)]
+        except ValueError:
+            raise BadModel('The .stl file has a coordinate that is not a number.') from None
+        corners = corners[:len(corners) // 3 * 3]
+
+    index = {}
+    vertices = []
+    triangles = []
+    for i in range(0, len(corners), 3):
+        triangle = corners[i:i + 3]
+        if len(set(triangle)) < 3:
+            continue
+        for corner in triangle:
+            if corner not in index:
+                if not all(map(math.isfinite, corner)):
+                    raise BadModel('The .stl file has a coordinate that is not a number.')
+                index[corner] = len(vertices)
+                vertices.append(corner)
+        triangles.append(tuple(index[corner] for corner in triangle))
+    if not triangles:
+        raise BadModel('The .stl file has no triangles in it (it may be empty or not an .stl).')
+    return vertices, triangles
+
+
+def _bed_center(settings):
+    """The middle of the template's printable area, from `printable_area`
+    ("0x0", "256x0", ...); the middle of a 256 mm bed if it can't be read."""
+    try:
+        xs, ys = zip(*(map(float, p.split('x')) for p in settings['printable_area']))
+        return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return 128.0, 128.0
+
+
+def _number(value):
+    return format(value, '.9g')
+
+
+def build_job_project(template_file, stl_data, name, out):
+    """Write to `out` (a path or a binary file) the project OrcaSlicer slices
+    for a job: the template's settings, as `strip_models` keeps them, with
+    the .stl `stl_data` on the plate as one object called `name`, in the
+    middle of the bed. It is laid out the way OrcaSlicer saves a project with
+    one .stl in it. Raises BadModel if the .stl can't be read."""
+    vertices, triangles = read_stl(stl_data)
+    metadata, members, settings = _read_template(template_file)
+
+    lows = [min(v[axis] for v in vertices) for axis in range(3)]
+    highs = [max(v[axis] for v in vertices) for axis in range(3)]
+    middle = [(lo + hi) / 2 for lo, hi in zip(lows, highs)]
+    bed_x, bed_y = _bed_center(settings)
+
+    # The mesh is stored around its own middle and placed on the bed by the
+    # build item, as OrcaSlicer does.
+    mesh = [
+        MODEL_HEADER,
+        ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n'
+        ' <resources>\n  <object id="1" type="model">\n   <mesh>\n    <vertices>\n',
+    ]
+    mesh.extend(
+        '     <vertex x="%s" y="%s" z="%s"/>\n'
+        % (_number(x - middle[0]), _number(y - middle[1]), _number(z - middle[2]))
+        for x, y, z in vertices
+    )
+    mesh.append('    </vertices>\n    <triangles>\n')
+    mesh.extend('     <triangle v1="%d" v2="%d" v3="%d"/>\n' % t for t in triangles)
+    mesh.append('    </triangles>\n   </mesh>\n  </object>\n </resources>\n <build/>\n</model>\n')
+
+    quoted = quoteattr(name)
+    _write_project(
+        out, metadata, members,
+        resources=(
+            '  <object id="2" type="model">\n   <components>\n'
+            f'    <component p:path="/{OBJECT_MEMBER}" objectid="1" '
+            'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n'
+            '   </components>\n  </object>\n'
+        ),
+        build=(
+            '  <item objectid="2" transform="1 0 0 0 1 0 0 0 1 %s %s %s" printable="1"/>\n'
+            % (_number(bed_x), _number(bed_y), _number(highs[2] - middle[2]))
+        ),
+        objects=(
+            '  <object id="2">\n'
+            f'    <metadata key="name" value={quoted}/>\n'
+            '    <metadata key="extruder" value="1"/>\n'
+            '    <part id="1" subtype="normal_part">\n'
+            f'      <metadata key="name" value={quoted}/>\n'
+            '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
+            '    </part>\n'
+            '  </object>\n'
+        ),
+        instances=(
+            '    <model_instance>\n'
+            '      <metadata key="object_id" value="2"/>\n'
+            '      <metadata key="instance_id" value="0"/>\n'
+            '    </model_instance>\n'
+        ),
+        mesh=''.join(mesh),
+    )

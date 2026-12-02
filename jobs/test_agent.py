@@ -434,9 +434,11 @@ class FakeBambuddy:
         self._maybe_fail('start')
         self.started.append(queue_id)
 
-    def queue_item_status(self, queue_id):
+    def queue_item(self, queue_id):
         item = self.queue.get(queue_id)
-        return item['status'] if item else johncad_agent.MISSING
+        if not item:
+            return johncad_agent.MISSING, ''
+        return item['status'], item.get('error_message', '')
 
     def add_printer(self, name, ip_address, access_code, serial_number):
         self._maybe_fail('add_printer')
@@ -639,6 +641,20 @@ class AgentProgramTests(AgentTestBase):
         job.refresh_from_db()
         self.assertEqual(job.status, Job.Status.FAILED)
         self.assertEqual(job.dispatch_error, 'Bambuddy queue item is "cancelled".')
+
+    def test_failed_print_reports_bambuddys_reason(self):
+        job = self.dispatched(bambuddy_queue_id='500', status=Job.Status.QUEUED)
+        self.bambuddy.queue['500'] = {
+            'status': 'failed',
+            'error_message': 'No filament loaded on this printer matches the file.',
+        }
+        self.prog.run_once()
+        job.refresh_from_db()
+        self.assertEqual(job.status, Job.Status.FAILED)
+        self.assertEqual(
+            job.dispatch_error,
+            'Bambuddy queue item is "failed". No filament loaded on this printer matches the file.',
+        )
 
     def test_missing_printer_id_is_reported(self):
         self.config.default_printer_id = None
