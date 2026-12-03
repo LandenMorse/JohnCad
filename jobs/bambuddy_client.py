@@ -66,6 +66,24 @@ PRINTER_STATUS_PATH = '/printers/{printer_id}/status'
 # as "Authorization: Bearer <token>" and lasts 24 hours by default.
 LOGIN_PATH = '/auth/login'
 
+# GET /printers/{id}/status is PrinterStatus (schemas/printer.py, read at
+# Bambuddy commit 960cf41, 2026-11-29): "state" is the printer's gcode_state
+# (IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED), "progress" 0-100,
+# "remaining_time" in minutes, "layer_num"/"total_layers", "subtask_name" (the
+# print's name), "hms_errors" [{"description"}], "awaiting_plate_clear",
+# "tray_now" (loaded tray; 255 = none) and the spools: "ams" [{"tray": [...]}]
+# and "vt_tray" (external spool), each tray with "tray_type"/"tray_sub_brands",
+# "state" (9 empty, 10 spool present, 11 loaded) and "exists" (None = unknown).
+NO_TRAY = 255
+SPOOL_STATES = {10, 11}
+# What JohnCad keeps of a printer's status: summarize_printer_status() makes
+# it on the agent, clean_printer_status() checks it on the site.
+STATUS_FIELDS = {
+    'connected': bool, 'state': str, 'print_name': str, 'error': str,
+    'progress': int, 'remaining_minutes': int, 'layer': int, 'total_layers': int,
+    'filament': bool, 'spools': list, 'plate_needs_clearing': bool,
+}
+
 UPLOAD_NAME = 'johncad-job-{job_id}.gcode.3mf'
 JOB_NAME_RE = re.compile(r'\bjohncad-job-(\d+)\b')
 
@@ -87,6 +105,59 @@ def as_int(value):
         return int(value)
     except (TypeError, ValueError):
         return value
+
+
+def _has_spool(tray):
+    if tray.get('exists') is not None:
+        return tray['exists'] is True
+    if tray.get('state') is not None:
+        return tray['state'] in SPOOL_STATES
+    return bool(tray.get('tray_type'))
+
+
+def summarize_printer_status(data):
+    """The part of Bambuddy's PrinterStatus that JohnCad shows teachers."""
+    data = data if isinstance(data, dict) else {}
+    trays = [tray for unit in data.get('ams') or [] if isinstance(unit, dict)
+             for tray in unit.get('tray') or []] + list(data.get('vt_tray') or [])
+    spools = [tray for tray in trays if isinstance(tray, dict) and _has_spool(tray)]
+    errors = [e.get('description') for e in data.get('hms_errors') or [] if isinstance(e, dict)]
+    return clean_printer_status({
+        'connected': data.get('connected') is True,
+        'state': data.get('state'),
+        'print_name': data.get('subtask_name'),
+        'error': next((e for e in errors if e), ''),
+        'progress': data.get('progress'),
+        'remaining_minutes': data.get('remaining_time'),
+        'layer': data.get('layer_num'),
+        'total_layers': data.get('total_layers'),
+        'filament': as_int(data.get('tray_now', NO_TRAY)) != NO_TRAY or bool(spools),
+        'spools': sorted({t.get('tray_sub_brands') or t.get('tray_type') or '' for t in spools} - {''}),
+        'plate_needs_clearing': data.get('awaiting_plate_clear') is True,
+    })
+
+
+def clean_printer_status(data):
+    """`data` reduced to STATUS_FIELDS with the right types: numbers are
+    non-negative ints or None, text is short, unknown keys are dropped."""
+    clean = {}
+    for name, kind in STATUS_FIELDS.items():
+        value = data.get(name) if isinstance(data, dict) else None
+        if kind is bool:
+            clean[name] = value is True
+        elif kind is int:
+            try:
+                clean[name] = max(int(float(value)), 0)
+            except (TypeError, ValueError, OverflowError):
+                clean[name] = None
+        elif kind is list:
+            clean[name] = [str(v)[:40] for v in value[:8]] if isinstance(value, list) else []
+        else:
+            clean[name] = str(value or '').strip()[:200]
+    clean['state'] = clean['state'].upper()
+    if clean['progress'] is not None:
+        clean['progress'] = min(clean['progress'], 100)
+    return clean
 
 
 class BambuddyClient:
@@ -250,10 +321,14 @@ class BambuddyClient:
                     return printer_id
         return None
 
+    def printer_status(self, printer_id):
+        """summarize_printer_status() of what the printer is doing now."""
+        return summarize_printer_status(
+            self._request('GET', PRINTER_STATUS_PATH.format(printer_id=printer_id)))
+
     def printer_connected(self, printer_id):
         """True once Bambuddy has a live connection to the printer."""
-        data = self._request('GET', PRINTER_STATUS_PATH.format(printer_id=printer_id))
-        return isinstance(data, dict) and data.get('connected') is True
+        return self.printer_status(printer_id)['connected']
 
     def delete_printer(self, printer_id):
         """Remove a printer from Bambuddy (its print archives are kept).

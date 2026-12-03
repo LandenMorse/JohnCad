@@ -1,6 +1,7 @@
 import hashlib
 import os
 import secrets
+from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -8,6 +9,7 @@ from django.core.files.base import ContentFile
 from django.core.validators import FileExtensionValidator, RegexValidator
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from .threemf import Presets, read_presets, strip_models, validate_slicer_template
 
@@ -95,6 +97,12 @@ class SlicerTemplate(models.Model):
         super().save(*args, **kwargs)
 
 
+def agent_offline_after():
+    """Seconds without a check-in after which a print agent, and the printer
+    status it reported, count as out of date."""
+    return settings.AGENT_POLL_INTERVAL * 4 + 30
+
+
 class PrinterQuerySet(models.QuerySet):
     def approvable(self):
         """Printers a job can be approved for: in use, with a template."""
@@ -134,14 +142,51 @@ class Printer(models.Model):
         default=True,
         help_text='Untick to stop offering this printer to teachers (keeps job history).',
     )
+    # What the printer is doing, as the print agent last read it from Bambuddy
+    # (bambuddy_client.STATUS_FIELDS). Read it through `live`.
+    live_status = models.JSONField(null=True, blank=True, editable=False)
+    status_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     objects = PrinterQuerySet.as_manager()
+
+    STATE_LABELS = {
+        'IDLE': 'Idle', 'PREPARE': 'Preparing', 'RUNNING': 'Printing', 'PAUSE': 'Paused',
+        'FINISH': 'Finished', 'FAILED': 'Failed',
+    }
+    BUSY_STATES = {'PREPARE', 'RUNNING', 'PAUSE'}
 
     class Meta:
         ordering = ['name']
 
     def __str__(self):
         return self.name
+
+    @property
+    def live(self):
+        """The agent's latest status for this printer, or None if there is
+        none or it is out of date. Adds `label` (Printing, Offline, ...),
+        `busy`, `finishes_at` and `problems` (what a teacher should look at)."""
+        if not self.live_status or not self.status_at:
+            return None
+        if (timezone.now() - self.status_at).total_seconds() > agent_offline_after():
+            return None
+        live = dict(self.live_status)
+        state = live.get('state', '')
+        live['busy'] = live.get('connected', False) and state in self.BUSY_STATES
+        live['label'] = (self.STATE_LABELS.get(state, state.title() or 'Unknown')
+                         if live.get('connected') else 'Offline')
+        minutes = live.get('remaining_minutes')
+        live['finishes_at'] = (self.status_at + timedelta(minutes=minutes)
+                               if live['busy'] and minutes is not None else None)
+        live['problems'] = [problem for problem, show in (
+            ('Offline' + (f": {live.get('error')}" if live.get('error') else ''),
+             not live.get('connected')),
+            ('No filament loaded', live.get('connected') and not live.get('filament')),
+            ('Plate needs clearing', live.get('plate_needs_clearing')),
+            (live.get('error'), live.get('connected') and live.get('error')),
+            ('Paused', state == 'PAUSE'),
+        ) if show]
+        return live
 
     def offer_template(self, template):
         """Let teachers choose `template` for this printer; it becomes the
@@ -245,6 +290,9 @@ class Job(models.Model):
     release_error = models.TextField(blank=True)
     # Set when staff click "plate cleared, release next" and Bambuddy starts it.
     released_at = models.DateTimeField(null=True, blank=True)
+    # The slicer's estimate, read from the sliced file (threemf.read_estimate).
+    print_seconds = models.PositiveIntegerField(null=True, blank=True, editable=False)
+    filament_grams = models.FloatField(null=True, blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     approved_at = models.DateTimeField(null=True, blank=True)
     working_at = models.DateTimeField(null=True, blank=True)
@@ -328,6 +376,11 @@ class PrinterAgent(models.Model):
     def __str__(self):
         return self.name
 
+    @property
+    def is_online(self):
+        return bool(self.last_seen_at) and (
+            (timezone.now() - self.last_seen_at).total_seconds() <= agent_offline_after())
+
     @staticmethod
     def hash_key(key):
         return hashlib.sha256(key.encode()).hexdigest()
@@ -346,6 +399,11 @@ class PrinterAgent(models.Model):
         if not key or not key.startswith(cls.KEY_PREFIX):
             return None
         return cls.objects.filter(key_hash=cls.hash_key(key), is_active=True).first()
+
+    def printers_in_scope(self):
+        """The in-use printers this agent prints for."""
+        printers = self.printers.all()
+        return (printers if printers.exists() else Printer.objects.all()).filter(is_active=True)
 
     def jobs_in_scope(self):
         """Jobs this agent may see and act on."""

@@ -19,7 +19,7 @@ from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .bambuddy_client import BambuddyError
+from .bambuddy_client import BambuddyError, summarize_printer_status
 from .models import AddPrinterTicket, Job, Printer, PrinterAgent
 from .tests import ReviewTestBase
 
@@ -413,6 +413,7 @@ class FakeBambuddy:
         self.connect_new_printers = True
         self.status_checks = 0
         self.can_manage_printers = True     # has BAMBUDDY_ADMIN_USERNAME/PASSWORD
+        self.live = {}              # printer id -> raw PrinterStatus
 
     def _maybe_fail(self, what):
         if what in self.fail:
@@ -456,6 +457,11 @@ class FakeBambuddy:
     def printer_connected(self, printer_id):
         self.status_checks += 1
         return self.printers[printer_id]['connected']
+
+    def printer_status(self, printer_id):
+        if printer_id not in self.live:
+            raise BambuddyError(f'Bambuddy GET /printers/{printer_id}/status returned 404: ...')
+        return summarize_printer_status(self.live[printer_id])
 
     def delete_printer(self, printer_id):
         self._maybe_fail('delete_printer')
@@ -521,6 +527,21 @@ class AgentProgramTests(AgentTestBase):
         self.assertEqual(job.status, Job.Status.FINISHED)
         self.prog.run_once()          # nothing left to do
         self.assertEqual(len(self.bambuddy.queue), 1)
+
+    def test_printer_status_reaches_the_site(self):
+        job = self.dispatched(status=Job.Status.WORKING, working_at=timezone.now())
+        self.bambuddy.queue['70'] = {'status': 'printing'}
+        self.bambuddy.live[4] = {
+            'connected': True, 'state': 'RUNNING', 'progress': 40, 'remaining_time': 30,
+            'subtask_name': f'johncad-job-{job.id}', 'tray_now': 1,
+        }
+        self.prog.run_once()
+        x1c, p1s = Printer.objects.get(pk=self.x1c.pk).live, Printer.objects.get(pk=self.p1s.pk).live
+        self.assertEqual((x1c['label'], x1c['progress'], x1c['remaining_minutes'], x1c['filament']),
+                         ('Printing', 40, 30, True))
+        self.assertEqual(p1s['label'], 'Offline')
+        self.assertIn('returned 404', p1s['error'])
+        self.assertIn(('POST', API + 'printers/status/', None), self.session.calls)
 
     def test_unassigned_job_uses_agent_default_printer(self):
         self.sliced(printer=None)

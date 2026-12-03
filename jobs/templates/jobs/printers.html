@@ -1,7 +1,7 @@
 {% extends "base.html" %}
+{% load jobs_extras %}
 {% block title %}Printers{% endblock %}
 {% block page_class %} wide{% endblock %}
-{% block head %}{% if auto_refresh %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
 {% block content %}
 <h1>Printers</h1>
 <p class="subtitle">Manage each printer and the slicer templates that can be used on it.</p>
@@ -16,6 +16,15 @@
 </div>
 {% endif %}
 
+<div id="printer-live" data-live>
+{% if alerts %}
+<div class="card">
+    <div class="stat-label">Needs attention</div>
+    <ul class="alert-list">
+        {% for printer, problem in alerts %}<li><strong>{{ printer.name }}</strong>: {{ problem }}{% if problem == 'Plate needs clearing' %} &mdash; <a href="{% url 'queue' %}">release the next job</a>{% endif %}</li>{% endfor %}
+    </ul>
+</div>
+{% endif %}
 <div class="printer-grid">
     {% for printer in printers %}
     <article class="card printer-card">
@@ -25,7 +34,34 @@
             {% elif not printer.templates.all %}<span class="status-badge status-rejected">Needs a template</span>
             {% else %}<span class="status-badge status-finished">Ready</span>{% endif %}
         </header>
+        {% with live=printer.live_now %}
+        {% if live.busy %}
+        <div class="print-picture" style="--progress: {{ live.progress|default:0 }}%{% if printer.current_job %}; --picture: url('{% url 'job-picture' printer.current_job.pk %}'){% endif %}"
+             role="img" aria-label="{{ live.progress|default:0 }}% printed">
+            <span class="print-picture-label">{{ live.progress|default:0 }}%{% if live.total_layers %} &middot; layer {{ live.layer }}/{{ live.total_layers }}{% endif %}</span>
+        </div>
+        {% endif %}
         <dl class="printer-facts">
+            {% if live %}
+            <dt>Status</dt>
+            <dd><span class="status-badge{% if not live.connected or live.error %} status-failed{% elif live.busy %} status-approved{% endif %}">{{ live.label }}</span>
+                {% if live.error %}<div class="error-detail">{{ live.error }}</div>{% endif %}</dd>
+            {% if live.busy %}
+            <dt>Printing</dt>
+            <dd>{% if printer.current_job %}{{ printer.current_job.attachment.name }}<div class="cell-sub">{{ printer.current_job.user.username }}</div>{% else %}{{ live.print_name|default:"—" }}{% endif %}</dd>
+            <dt>Time left</dt>
+            <dd>{% if live.remaining_minutes is not None %}{{ live.remaining_minutes|duration }}<div class="cell-sub">done {{ live.finishes_at|clock }}</div>{% else %}—{% endif %}</dd>
+            {% endif %}
+            {% if live.connected %}
+            <dt>Filament</dt>
+            <dd>{% if live.filament %}<span class="status-badge status-finished">Yes</span>{% else %}<span class="status-badge status-failed">No</span>{% endif %}
+                {% if live.spools %}<div class="cell-sub">{{ live.spools|join:", " }}</div>{% endif %}</dd>
+            {% endif %}
+            {% elif via_agent and printer.is_active %}
+            <dt>Status</dt><dd class="cell-sub">No live status from the print agent</dd>
+            {% endif %}
+            <dt>Queue</dt>
+            <dd>{% if printer.waiting %}{{ printer.waiting }} waiting{% if printer.waiting_seconds %} <span class="cell-sub">(~{{ printer.waiting_seconds|duration:"s" }} of printing)</span>{% endif %}{% else %}<span class="cell-sub">Empty</span>{% endif %}</dd>
             <dt>Serial</dt><dd>{{ printer.serial_number|default:"—" }}</dd>
             <dt>Bambuddy id</dt><dd>{{ printer.bambuddy_printer_id }}</dd>
         </dl>
@@ -39,11 +75,13 @@
                 {% endfor %}
             </ul>
         </div>
+        {% endwith %}
         <a class="btn" href="{% url 'printer-detail' printer.pk %}">Manage</a>
     </article>
     {% empty %}
     <div class="card"><p class="subtitle">No printers yet. Add one below.</p></div>
     {% endfor %}
+</div>
 </div>
 
 <h2>Slicer templates</h2>
@@ -96,7 +134,7 @@
 </div>
 
 <h2>Requests</h2>
-<div class="card">
+<div class="card" id="printer-requests" data-live>
     <div class="table-wrap">
     <table>
         <thead>
@@ -128,6 +166,5 @@
         </tbody>
     </table>
     </div>
-    {% if auto_refresh %}<p class="subtitle">This page refreshes by itself while a request is in progress.</p>{% endif %}
 </div>
 {% endblock %}

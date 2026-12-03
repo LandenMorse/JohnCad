@@ -7,7 +7,7 @@ from django.conf import settings
 from django.core.files import File
 
 from .models import Job
-from .threemf import BadModel, build_job_project
+from .threemf import BadModel, build_job_project, read_estimate
 
 
 class SlicerNotConfigured(NotImplementedError):
@@ -199,9 +199,10 @@ def slice_to_3mf(job):
 
         with output.open('rb') as f:
             job.sliced_file.save(f'{job.id}.gcode.3mf', File(f), save=False)
+        job.print_seconds, job.filament_grams = read_estimate(output)
 
     job.status = Job.Status.QUEUED
-    job.save(update_fields=['sliced_file', 'status'])
+    job.save(update_fields=['sliced_file', 'status', 'print_seconds', 'filament_grams'])
 
 
 def _run_orca(command, base_command, tmp_dir):

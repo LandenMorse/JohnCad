@@ -207,6 +207,26 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   Caddy doesn't block it. Tested against a fake Bambuddy over real HTTP, and in
   production use at the school. CI also checks that an agent can connect to a
   freshly installed site (`agent/johncad_agent.py --check`).
+- **Live printer status** (agent mode only): each poll lists the agent's
+  in-use printers (`printers`); the agent reads Bambuddy's
+  `GET /printers/<id>/status`, reduces it with
+  `bambuddy_client.summarize_printer_status()` (state, progress, minutes left,
+  layers, filament yes/no, spools, first HMS error, plate waiting) and posts
+  it to `printers/status/`; the site keeps it on `Printer.live_status` /
+  `status_at` (`clean_printer_status()` again) and `Printer.live` ignores it
+  once older than `agent_offline_after()`. `/printers/` cards show it, with a
+  "Needs attention" list (offline, no filament, plate to clear, errors) and a
+  picture of the plate (`job-picture`, `Metadata/plate_1.png` from the sliced
+  file, scoped like downloads) coloured in from the bottom as it prints.
+  `/queue/` shows time left and an estimated finish per job
+  (`services.estimate_queue`: the printer's minutes left for the printing
+  job, then the slicer's estimates, `Job.print_seconds`/`filament_grams` read
+  by `threemf.read_estimate` when slicing, for the jobs behind it).
+  `static/js/live.js` refreshes elements marked `data-live` every 15s (no
+  more full-page reload on `/printers/`). The nav shows how many jobs wait
+  for review (`jobs.context_processors`). The Bambuddy status fields are from
+  its source, not yet run against a live Bambuddy, and Orca's CLI may not
+  write the plate picture on a headless Pi (the card then shows a plain fill).
 - **Bambuddy client** (`jobs/bambuddy_client.py`, no Django imports, shared
   with the agent; `jobs/bambuddy.py` wraps it with settings and parses the
   webhook): every Bambuddy API detail lives here as constants, checked against Bambuddy's source (commit `98ecaf5`,

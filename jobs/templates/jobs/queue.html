@@ -1,16 +1,19 @@
 {% extends "base.html" %}
+{% load jobs_extras %}
 {% block title %}Print Queue{% endblock %}
 {% block content %}
 <h1>Print Queue</h1>
 <p class="subtitle">Jobs currently queued or being printed.</p>
 
 {% if user.is_staff %}
+<div id="queue-staff" data-live>
 {% if via_agent %}
 <div class="card">
     {% for agent in agents %}
     <p>Print agent <strong>{{ agent.name }}</strong>:
-        {% if not agent.last_seen_at %}has never checked in.
-        {% else %}last checked in {{ agent.last_seen_at|timesince }} ago.{% endif %}
+        {% if not agent.last_seen_at %}<span class="status-badge status-failed">Offline</span> has never checked in.
+        {% elif agent.is_online %}last checked in {{ agent.last_seen_at|timesince }} ago.
+        {% else %}<span class="status-badge status-failed">Offline</span> last checked in {{ agent.last_seen_at|timesince }} ago. Is the printer Pi on?{% endif %}
     </p>
     {% empty %}
     <p class="subtitle">No print agent is set up yet (add one in /admin/), so jobs can't reach the printers.</p>
@@ -22,6 +25,7 @@
     <p>{% if staged.printer %}<strong>{{ staged.printer.name }}</strong> &mdash; {% endif %}Next up: <strong>{{ staged.attachment.name }}</strong> ({{ staged.user.username }}).
         {% if staged.release_requested_at %}Release requested, waiting for the print agent to start it.{% else %}Clear the build plate, then release it.{% endif %}</p>
     {% if staged.release_error %}<div class="error-detail">Last release failed: {{ staged.release_error }}</div>{% endif %}
+    {% for problem in staged.printer.live.problems %}{% if problem != 'Plate needs clearing' %}<div class="error-detail">{{ staged.printer.name }}: {{ problem }}</div>{% endif %}{% endfor %}
     {% if not staged.release_requested_at %}
     <form method="post" action="{% url 'queue-release-next' %}">
         {% csrf_token %}
@@ -33,13 +37,14 @@
     <p class="subtitle">No job is waiting for the plate to be cleared.</p>
     {% endfor %}
 </div>
+</div>
 {% endif %}
 
-<div class="card">
+<div class="card" id="queue-jobs" data-live>
     <div class="table-wrap">
     <table>
         <thead>
-            <tr><th>Attachment</th><th>Student</th><th>Printer</th><th>Status</th></tr>
+            <tr><th>Attachment</th><th>Student</th><th>Printer</th><th>Status</th><th>Time left</th></tr>
         </thead>
         <tbody>
             {% for job in jobs %}
@@ -48,9 +53,15 @@
                 <td>{{ job.user.username }}</td>
                 <td>{{ job.printer.name|default:"—" }}</td>
                 <td><span class="status-badge">{% if job.dispatch_state == 'staged' %}Waiting for plate clear{% elif job.dispatch_state == 'releasing' or job.dispatch_state == 'released' %}Starting{% else %}{{ job.get_status_display }}{% endif %}</span></td>
+                <td>
+                    {% if job.live.progress is not None and job.live.busy %}<div class="progress-bar" style="--progress: {{ job.live.progress }}%" title="{{ job.live.progress }}% printed"><span></span></div>{% endif %}
+                    {% if job.minutes_left is not None %}{% if job.status == 'queued' %}~{% endif %}{{ job.minutes_left|duration }}
+                    <div class="cell-sub" title="If each plate is cleared as soon as the print before it ends.">done {% if job.status == 'queued' %}about {% endif %}{{ job.done_at|clock }}</div>
+                    {% else %}<span class="cell-sub">—</span>{% endif %}
+                </td>
             </tr>
             {% empty %}
-            <tr class="empty-row"><td colspan="4">Nothing in the queue right now.</td></tr>
+            <tr class="empty-row"><td colspan="5">Nothing in the queue right now.</td></tr>
             {% endfor %}
         </tbody>
     </table>

@@ -353,3 +353,43 @@ def build_job_project(template_file, stl_data, name, out):
         ),
         mesh=''.join(mesh),
     )
+
+
+# What OrcaSlicer writes into a sliced .gcode.3mf: per plate, the estimated
+# print time ("prediction", seconds) and filament weight ("weight", grams) in
+# slice_info.config, and a picture of the plate.
+SLICE_INFO_MEMBER = 'Metadata/slice_info.config'
+SLICE_INFO_RE = re.compile(rb'<metadata\s+key="(prediction|weight)"\s+value="([\d.]+)"')
+PLATE_PICTURE_MEMBER = 'Metadata/plate_1.png'
+MAX_PICTURE_BYTES = 2 * 1024 * 1024
+
+
+class Estimate(NamedTuple):
+    seconds: int | None = None
+    grams: float | None = None
+
+
+def _member(file, name, limit):
+    """The bytes of one member of a zip (`file`: a path or binary file), or
+    None if it is missing, too large or not a zip."""
+    try:
+        with zipfile.ZipFile(file) as archive:
+            info = archive.getinfo(name)
+            return archive.read(info) if info.file_size <= limit else None
+    except (KeyError, zipfile.BadZipFile, OSError):
+        return None
+
+
+def read_estimate(file):
+    """The slicer's Estimate for a sliced .gcode.3mf (summed over its plates);
+    None values if it gives none."""
+    totals = {}
+    for key, value in SLICE_INFO_RE.findall(_member(file, SLICE_INFO_MEMBER, MAX_SETTINGS_BYTES) or b''):
+        totals[key] = totals.get(key, 0) + float(value)
+    seconds = totals.get(b'prediction')
+    return Estimate(round(seconds) if seconds is not None else None, totals.get(b'weight'))
+
+
+def read_plate_picture(file):
+    """The PNG of the first plate in a sliced .gcode.3mf, or None."""
+    return _member(file, PLATE_PICTURE_MEMBER, MAX_PICTURE_BYTES)

@@ -27,6 +27,17 @@ printer Pi (Pi 3, at school): johncad-agent -> Bambuddy REST API -> Bambuddy -> 
   `/printers/`, the agent adds the printer to Bambuddy, waits until Bambuddy
   is connected to it, and reports its Bambuddy id; the site then creates the
   printer. Not available in direct mode.
+- **Live printer status**: each round the agent reads `GET
+  /printers/{id}/status` for the printers the poll lists (`printers`) and
+  posts a summary to `printers/status/` (`bambuddy_client.STATUS_FIELDS`:
+  state, progress, minutes left, layers, filament loaded, spools, Bambuddy's
+  first error, plate waiting to be cleared). It is stored on `Printer`
+  (`live_status`, `status_at`) and ignored once older than
+  `AGENT_POLL_INTERVAL * 4 + 30` seconds. `/printers/` shows it on each card
+  with the slicer's plate picture filling in with the progress; `/queue/`
+  shows time left and an estimated finish for each job, from the printer for
+  the one printing and the slicer's estimate (`Job.print_seconds`, read from
+  the sliced file) for the ones waiting. Not available in direct mode.
 - Setup: [agent/README.md](../agent/README.md). Day-to-day:
   [operations.md](operations.md#the-printer-pi).
 
@@ -90,7 +101,9 @@ live Bambuddy through the agent:
   `POST /printers` and `{"name", "ip_address", "access_code",
   "serial_number"}`; `GET /printers` lists them with `id` and
   `serial_number`; `GET /printers/{id}/status` has `"connected": true` once
-  Bambuddy has reached the printer; `DELETE /printers/{id}?delete_archives=false`
+  Bambuddy has reached the printer (fields used for live status: see
+  `jobs/bambuddy_client.py`, read from Bambuddy's `schemas/printer.py` at
+  commit `960cf41`, not yet run against a live Bambuddy); `DELETE /printers/{id}?delete_archives=false`
   removes one. The agent adds a printer, finds its id by serial number, waits
   for `connected`, and removes it again if it never connects.
 - Upload: `POST /library/files/`, multipart field `file`, response

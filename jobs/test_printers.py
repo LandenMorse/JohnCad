@@ -407,9 +407,10 @@ class PrintersPageTests(PrinterTestBase):
         self.assertContains(response, 'Waiting for the print agent')
         self.assertContains(response, 'Bambuddy could not connect to the printer.')
         self.assertNotContains(response, 'SECRET99')
-        self.assertContains(response, 'http-equiv="refresh"')
+        # The requests table updates itself, so a finished request shows up.
+        self.assertContains(response, 'id="printer-requests" data-live')
 
-    def test_page_stops_refreshing_when_nothing_is_open(self):
+    def test_page_never_reloads_under_a_form(self):
         self.client.force_login(self.teacher)
         self.assertNotContains(self.client.get(reverse('printers')), 'http-equiv="refresh"')
 
@@ -761,15 +762,14 @@ class TemplateLibraryMigrationTests(TransactionTestCase):
             printer=old, filament=filament, slot=1,
         )
 
-        self.migrate(self.AFTER)
-        printer = Printer.objects.get()
+        # The model as of 0010: later migrations add columns the current one has.
+        printer = self.migrate(self.AFTER).get_model('jobs', 'Printer').objects.get()
         self.assertEqual(
             (printer.name, printer.bambuddy_printer_id, printer.serial_number, printer.is_active),
             ('X1C', 4, '01P00A000000002', True),
         )
         self.assertIsNone(printer.default_template)
         self.assertFalse(printer.templates.exists())
-        self.assertFalse(Printer.objects.approvable().exists())
         with connection.cursor() as cursor:
             tables = set(connection.introspection.table_names(cursor))
             columns = {

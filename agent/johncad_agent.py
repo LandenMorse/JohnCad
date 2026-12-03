@@ -245,6 +245,8 @@ class Agent:
         for item in work.get('track', []):
             if item['id'] not in busy:
                 self.track(item)
+        if work.get('printers'):
+            self.report_printer_status(work['printers'])
         # Last, because waiting for a new printer to connect can take a minute
         # and prints shouldn't wait behind it.
         tickets = work.get('printer_tickets', [])
@@ -496,13 +498,33 @@ class Agent:
             body['detail'] = f'Bambuddy queue item is "{status}".'
             if reason:
                 body['detail'] += f' {reason}'
-        try:
-            self.home.post(f'jobs/{job_id}/event/', body)
+        if self.report(f'jobs/{job_id}/event/', body):
             log.info('Job #%s: reported %s.', job_id, event)
+
+    def report(self, path, body):
+        """Post something the site may turn down (4xx: logged, False); an
+        unreachable site raises HomeError."""
+        try:
+            self.home.post(path, body)
         except HomeError as exc:
             if exc.status is None or exc.status >= 500:
                 raise
-            log.warning('Job #%s: site rejected %s: %s', job_id, event, exc)
+            log.warning('Site rejected %s: %s', path, exc)
+            return False
+        return True
+
+    def report_printer_status(self, printer_ids):
+        """Tell the site what each printer is doing (progress, time left,
+        filament) for /queue/ and /printers/. Not kept if the site can't take
+        it: the next round sends fresher numbers."""
+        statuses = {}
+        for printer_id in printer_ids:
+            try:
+                statuses[str(printer_id)] = self.bambuddy.printer_status(printer_id)
+            except BambuddyError as exc:
+                log.debug('Printer %s: no status from Bambuddy: %s', printer_id, exc)
+                statuses[str(printer_id)] = {'error': f'Bambuddy has no status for it: {exc}'}
+        self.report('printers/status/', {'printers': statuses})
 
 
 def acquire_lock(state_dir):

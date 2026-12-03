@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load jobs_extras %}
 {% block title %}Review Jobs{% endblock %}
 {% block page_class %} wide{% endblock %}
 {% block head %}{% if auto_refresh %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
@@ -64,6 +65,8 @@
             <dt>Class</dt><dd>{{ job.classroom.name|default:"—" }}</dd>
             <dt>Printer</dt>
             <dd>{{ job.printer.name|default:"—" }}{% if job.template %}<div class="cell-sub">{{ job.template.name }}</div>{% endif %}</dd>
+            {% if job.print_seconds or job.filament_grams %}<dt>Estimate</dt>
+            <dd>{{ job.print_seconds|duration:"s"|default:"—" }}{% if job.filament_grams %} &middot; {{ job.filament_grams|floatformat:0 }} g filament{% endif %}</dd>{% endif %}
             <dt>Uploaded</dt><dd>{{ job.attachment.uploaded_at }}</dd>
             <dt>Requested</dt><dd>{{ job.created_at }}</dd>
         </dl>
