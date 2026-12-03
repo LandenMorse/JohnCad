@@ -96,16 +96,21 @@ to be allowed for the Pi first (ask IT; the agent can't work around it).
    checkout starts only Bambuddy (`docker-compose.yml` also has the site's
    database, which you don't start here). Open `http://<printer pi>:8080` and
    create an API key (Settings > API keys) with **Manage library**, **Add to
-   queue**, **Read status**, and permission to **add and remove printers**
-   (the agent adds the printers teachers request on the site's Printers page,
-   and removes one again if Bambuddy can't connect to it). Printers need LAN
+   queue** and **Read status**, for all printers (a key limited to some
+   printers can't see the ones teachers add later). Bambuddy never lets an
+   API key add or delete printers, so for the printers teachers request on
+   the site's Printers page also create a Bambuddy **user** for the agent, in
+   a group with only the printers create, delete and read permissions, with
+   two-factor login off. Its username and password go in
+   `BAMBUDDY_ADMIN_USERNAME`/`BAMBUDDY_ADMIN_PASSWORD`; without them printer
+   requests wait and everything else works. Printers need LAN
    Mode on and auto-updates off. There is no webhook to set up; the agent
    reads print status from Bambuddy's queue. Pin `BAMBUDDY_VERSION` in a `.env` next to
    `docker-compose.yml` once you have a version that works.
 3. **Config**:
    ```bash
    sudo cp agent/johncad-agent.env.example /etc/johncad-agent.env
-   sudo nano /etc/johncad-agent.env      # JOHNCAD_AGENT_KEY, BAMBUDDY_API_KEY, BAMBUDDY_PRINTER_ID
+   sudo nano /etc/johncad-agent.env      # JOHNCAD_AGENT_KEY, BAMBUDDY_API_KEY, BAMBUDDY_ADMIN_*, BAMBUDDY_PRINTER_ID
    sudo chown $USER /etc/johncad-agent.env && sudo chmod 600 /etc/johncad-agent.env
    ```
 4. **Test the connection**:
@@ -152,9 +157,10 @@ two Pis on the same version.
 | "Sending failed: … BAMBUDDY_PRINTER_ID" | Job has no printer and the agent has no fallback id |
 | "Sending failed: Adding to the Bambuddy queue failed …" | Wrong Bambuddy printer id on the Printer in `/admin/`, or printer offline in Bambuddy. Fix it, then **Retry** on `/review/` (the upload is reused) |
 | "Last release failed: … 409" on `/queue/` | Bambuddy thinks the loaded spool is too short. Check the filament, then release again |
-| Printer request stays "Waiting for the print agent" | Agent offline, or running an older version: `git pull` and restart it |
+| Printer request stays "Waiting for the print agent" | Agent offline, running an older version (`git pull` and restart it), or `BAMBUDDY_ADMIN_USERNAME`/`PASSWORD` not set (the log says so) |
 | Printer request failed: "could not connect to the printer" | Printer off, LAN Mode off, or a wrong IP address, access code or serial number. Fix it and add the printer again |
-| Printer request failed: "returned 403" | The Bambuddy API key lacks permission to add printers |
+| Printer request failed: "refused the login" / "two-factor login" | Wrong `BAMBUDDY_ADMIN_*` in `/etc/johncad-agent.env`, or 2FA on for that Bambuddy user |
+| Printer request failed: "returned 403" | The Bambuddy agent user's group lacks the printers create/delete permission. ("API keys cannot be used for administrative operations" means an older agent is still using the API key: `git pull` and restart) |
 | Download keeps restarting | Checksum mismatch: the file changed on the site. It re-downloads on its own |
 
 ## API (for reference)

@@ -50,11 +50,21 @@ MISSING = 'missing'
 # {"name", "ip_address", "access_code", "serial_number"}. GET /printers lists
 # [{"id", "name", "ip_address", "serial_number", "model", ...}].
 # GET /printers/{id}/status has "connected": true once Bambuddy has reached the
-# printer. DELETE /printers/{id}?delete_archives=false removes one. The API
-# key needs permission to add printers and read their status.
+# printer. DELETE /printers/{id}?delete_archives=false removes one.
+# Listing and status work with the API key ("Read status"; a key limited to
+# some printers doesn't see a new one). Adding and deleting printers need
+# printers:create / printers:delete, which Bambuddy never grants an API key
+# (403 "API keys cannot be used for administrative operations", core/auth.py
+# on main, read 2026-12-02), so those two calls use a Bambuddy user's login.
 PRINTERS_PATH = '/printers/'
 PRINTER_PATH = '/printers/{printer_id}'
 PRINTER_STATUS_PATH = '/printers/{printer_id}/status'
+
+# POST /auth/login takes {"username", "password"} and returns
+# {"access_token", "token_type": "bearer", ...}, or {"requires_2fa": true,
+# ...} with no token when the user has two-factor login. The token is sent
+# as "Authorization: Bearer <token>" and lasts 24 hours by default.
+LOGIN_PATH = '/auth/login'
 
 UPLOAD_NAME = 'johncad-job-{job_id}.gcode.3mf'
 JOB_NAME_RE = re.compile(r'\bjohncad-job-(\d+)\b')
@@ -80,25 +90,42 @@ def as_int(value):
 
 
 class BambuddyClient:
-    def __init__(self, base_url, api_key, timeout=60):
+    def __init__(self, base_url, api_key, timeout=60, admin_username='', admin_password=''):
         if not base_url or not api_key:
             raise BambuddyNotConfigured('BAMBUDDY_URL and BAMBUDDY_API_KEY must be set.')
         self.base_url = base_url.rstrip('/')
         self.api_key = api_key
         self.timeout = timeout
+        # A Bambuddy user for adding and removing printers (see LOGIN_PATH).
+        self.admin_username = admin_username
+        self.admin_password = admin_password
+        self._token = None          # in memory only
 
-    def _request(self, method, path, **kwargs):
+    @property
+    def can_manage_printers(self):
+        return bool(self.admin_username and self.admin_password)
+
+    def _send(self, method, path, headers, **kwargs):
         url = self.base_url + API_PREFIX + path
         try:
-            response = requests.request(
-                method,
-                url,
-                headers={API_KEY_HEADER: self.api_key},
-                timeout=self.timeout,
-                **kwargs,
-            )
+            return requests.request(method, url, headers=headers, timeout=self.timeout, **kwargs)
         except requests.RequestException as exc:
             raise BambuddyError(f'Could not reach Bambuddy at {self.base_url}: {exc}') from exc
+
+    def _request(self, method, path, admin=False, **kwargs):
+        """Call Bambuddy with the API key, or with admin=True as the
+        admin user (logging in again once if the token has expired)."""
+        if admin:
+            response = self._send(method, path, self._admin_headers(), **kwargs)
+            if response.status_code == 401:
+                self._token = None
+                response = self._send(method, path, self._admin_headers(), **kwargs)
+        else:
+            response = self._send(method, path, {API_KEY_HEADER: self.api_key}, **kwargs)
+        return self._result(method, path, response)
+
+    @staticmethod
+    def _result(method, path, response):
         if response.status_code >= 400:
             raise BambuddyError(
                 f'Bambuddy {method} {path} returned {response.status_code}: {response.text[:500]}'
@@ -111,6 +138,34 @@ class BambuddyClient:
             raise BambuddyError(
                 f'Bambuddy {method} {path} returned non-JSON: {response.text[:200]}'
             ) from exc
+
+    def _admin_headers(self):
+        return {'Authorization': f'Bearer {self.admin_token()}'}
+
+    def admin_token(self):
+        """Log in as the admin user (once; the token is reused until it
+        expires). Raises BambuddyNotConfigured without a username/password."""
+        if not self.can_manage_printers:
+            raise BambuddyNotConfigured(
+                'Adding printers needs BAMBUDDY_ADMIN_USERNAME and BAMBUDDY_ADMIN_PASSWORD.')
+        if self._token is None:
+            response = self._send('POST', LOGIN_PATH, {}, json={
+                'username': self.admin_username, 'password': self.admin_password,
+            })
+            if response.status_code == 401:
+                raise BambuddyError(
+                    f'Bambuddy refused the login for "{self.admin_username}": check '
+                    'BAMBUDDY_ADMIN_USERNAME and BAMBUDDY_ADMIN_PASSWORD.')
+            data = self._result('POST', LOGIN_PATH, response)
+            if isinstance(data, dict) and data.get('requires_2fa'):
+                raise BambuddyError(
+                    f'The Bambuddy user "{self.admin_username}" has two-factor login '
+                    'switched on; the agent cannot use it.')
+            token = data.get('access_token') if isinstance(data, dict) else None
+            if not token:
+                raise BambuddyError('Bambuddy login returned no access_token.')
+            self._token = token
+        return self._token
 
     @staticmethod
     def _id(data, what):
@@ -170,8 +225,9 @@ class BambuddyClient:
 
     def add_printer(self, name, ip_address, access_code, serial_number):
         """Register a printer with Bambuddy. Use find_printer_id() afterwards
-        for its id, and printer_connected() to see whether Bambuddy reached it."""
-        self._request('POST', PRINTERS_PATH, json={
+        for its id, and printer_connected() to see whether Bambuddy reached it.
+        Uses the admin login."""
+        self._request('POST', PRINTERS_PATH, admin=True, json={
             'name': name,
             'ip_address': ip_address,
             'access_code': access_code,
@@ -200,8 +256,9 @@ class BambuddyClient:
         return isinstance(data, dict) and data.get('connected') is True
 
     def delete_printer(self, printer_id):
-        """Remove a printer from Bambuddy (its print archives are kept)."""
+        """Remove a printer from Bambuddy (its print archives are kept).
+        Uses the admin login."""
         self._request(
-            'DELETE', PRINTER_PATH.format(printer_id=printer_id),
+            'DELETE', PRINTER_PATH.format(printer_id=printer_id), admin=True,
             params={'delete_archives': 'false'},
         )

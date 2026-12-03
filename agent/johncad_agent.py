@@ -18,7 +18,11 @@ Configuration is read from the environment (see johncad-agent.env.example):
   BAMBUDDY_URL         default http://127.0.0.1:8080
   BAMBUDDY_API_KEY     Bambuddy API key: Manage library, Add to queue, Read status
   BAMBUDDY_PRINTER_ID  Bambuddy printer id for jobs with no printer chosen
-  AGENT_STATE_DIR      default /var/lib/johncad-agent
+  BAMBUDDY_ADMIN_USERNAME, BAMBUDDY_ADMIN_PASSWORD
+                       a Bambuddy user allowed to add and delete printers
+                       (API keys never can); without them printer requests
+                       from the site's Printers page are left for later
+  AGENT_STATE_DIR     default /var/lib/johncad-agent
   AGENT_CHUNK_MB       download chunk size, default 4
   AGENT_POLL_INTERVAL  seconds; default: whatever the site says (15)
   BAMBUDDY_TIMEOUT     seconds, default 60
@@ -77,6 +81,8 @@ class Config:
         self.bambuddy_url = env.get('BAMBUDDY_URL', 'http://127.0.0.1:8080')
         self.bambuddy_key = env.get('BAMBUDDY_API_KEY', '').strip()
         self.default_printer_id = env.get('BAMBUDDY_PRINTER_ID', '').strip() or None
+        self.bambuddy_admin_username = env.get('BAMBUDDY_ADMIN_USERNAME', '').strip()
+        self.bambuddy_admin_password = env.get('BAMBUDDY_ADMIN_PASSWORD', '')
         self.state_dir = Path(env.get('AGENT_STATE_DIR', '/var/lib/johncad-agent'))
         self.chunk_size = int(float(env.get('AGENT_CHUNK_MB', '4')) * 1024 * 1024)
         interval = env.get('AGENT_POLL_INTERVAL', '').strip()
@@ -198,9 +204,12 @@ class Agent:
         self.home = home or Home(config)
         self.bambuddy = bambuddy or BambuddyClient(
             config.bambuddy_url, config.bambuddy_key, config.bambuddy_timeout,
+            admin_username=config.bambuddy_admin_username,
+            admin_password=config.bambuddy_admin_password,
         )
         self.state = state or State(config.state_dir)
         self.missing_logged = set()
+        self.tickets_skipped_logged = False
 
     # -- main loop ------------------------------------------------------------
 
@@ -238,8 +247,16 @@ class Agent:
                 self.track(item)
         # Last, because waiting for a new printer to connect can take a minute
         # and prints shouldn't wait behind it.
+        tickets = work.get('printer_tickets', [])
+        if tickets and not self.bambuddy.can_manage_printers:
+            # Left pending, not failed: an agent with the login can take them.
+            if not self.tickets_skipped_logged:
+                self.tickets_skipped_logged = True
+                log.warning('%s printer request(s) waiting: set BAMBUDDY_ADMIN_USERNAME and '
+                            'BAMBUDDY_ADMIN_PASSWORD to add printers.', len(tickets))
+            tickets = []
         busy_tickets = self.state.busy_tickets()
-        for item in work.get('printer_tickets', []):
+        for item in tickets:
             if item['id'] not in busy_tickets:
                 self.add_printer(item)
         self.flush_outbox()
@@ -537,6 +554,20 @@ def main(argv=None):
         print(f'Connected to {config.url} as agent "{work.get("agent")}".')
         print(f'Waiting to dispatch: {len(work.get("dispatch", []))}, to release: '
               f'{len(work.get("release", []))}, in flight: {len(work.get("track", []))}.')
+        if not (config.bambuddy_admin_username and config.bambuddy_admin_password):
+            print('No BAMBUDDY_ADMIN_USERNAME/PASSWORD: printer requests will wait.')
+            return 0
+        client = BambuddyClient(
+            config.bambuddy_url, config.bambuddy_key, config.bambuddy_timeout,
+            admin_username=config.bambuddy_admin_username,
+            admin_password=config.bambuddy_admin_password,
+        )
+        try:
+            client.admin_token()
+        except BambuddyError as exc:
+            log.error('Bambuddy admin login failed: %s', exc)
+            return 1
+        print(f'Logged in to Bambuddy as "{config.bambuddy_admin_username}" (can add printers).')
         return 0
 
     lock = acquire_lock(config.state_dir)
