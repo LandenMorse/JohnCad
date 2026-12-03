@@ -4,7 +4,8 @@ from urllib.parse import urlencode
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.http import FileResponse
+from django.db.models import Count, Q, Sum
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
@@ -17,7 +18,10 @@ from . import printer_tickets
 from .dispatch import next_staged_jobs, release_next, retry_dispatch
 from .forms import AddPrinterTicketForm, JobApprovalForm, PrinterForm, SlicerTemplateForm
 from .models import AddPrinterTicket, Job, Printer, PrinterAgent, SlicerTemplate
-from .services import approve_job, delete_job, delete_template, jobs_visible_to, reject_job
+from .services import (
+    approve_job, delete_job, delete_template, estimate_queue, jobs_visible_to, reject_job,
+)
+from .threemf import read_plate_picture
 
 
 @login_required
@@ -50,11 +54,10 @@ def queue(request):
     if request.user.is_staff and settings.BAMBUDDY_VIA_AGENT:
         agents = list(PrinterAgent.objects.filter(is_active=True))
     return render(request, 'jobs/queue.html', {
-        'jobs': jobs,
+        'jobs': estimate_queue(jobs),
         'next_staged': next_staged_jobs() if request.user.is_staff else [],
         'via_agent': settings.BAMBUDDY_VIA_AGENT,
         'agents': agents,
-        'agent_offline_after': settings.AGENT_POLL_INTERVAL * 4 + 30,
     })
 
 
@@ -197,6 +200,22 @@ def review_retry_dispatch(request, pk):
     return _back_to_review(request)
 
 
+@staff_required
+def job_picture(request, pk):
+    """The slicer's picture of the job's plate (from its sliced file)."""
+    job = get_object_or_404(jobs_visible_to(request.user).exclude(sliced_file=''), pk=pk)
+    try:
+        with job.sliced_file.open('rb') as f:
+            picture = read_plate_picture(f)
+    except (OSError, ValueError):
+        picture = None
+    if picture is None:
+        raise Http404('The sliced file has no picture of the plate.')
+    response = HttpResponse(picture, content_type='image/png')
+    response['Cache-Control'] = 'private, max-age=86400'
+    return response
+
+
 TICKET_HISTORY = 25
 
 
@@ -224,15 +243,28 @@ def printers(request):
     tickets = list(
         AddPrinterTicket.objects.select_related('requested_by', 'printer')[:TICKET_HISTORY]
     )
+    queued = Q(jobs__status=Job.Status.QUEUED)
+    printer_list = list(
+        Printer.objects.select_related('default_template').prefetch_related('templates')
+        .annotate(waiting=Count('jobs', filter=queued),
+                  waiting_seconds=Sum('jobs__print_seconds', filter=queued))
+    )
+    printing = {
+        job.printer_id: job for job in jobs_visible_to(request.user)
+        .filter(status=Job.Status.WORKING).select_related('attachment', 'user')
+    }
+    for printer in printer_list:
+        printer.live_now = printer.live
+        printer.current_job = printing.get(printer.pk)
     return render(request, 'jobs/printers.html', {
         'form': form,
         'tickets': tickets,
-        'printers': Printer.objects.select_related('default_template').prefetch_related('templates'),
+        'printers': printer_list,
+        'alerts': [(printer, problem) for printer in printer_list if printer.is_active
+                   and printer.live_now for problem in printer.live_now['problems']],
         'templates': SlicerTemplate.objects.select_related('uploaded_by').prefetch_related('printers'),
         'via_agent': settings.BAMBUDDY_VIA_AGENT,
         'agents': list(PrinterAgent.objects.filter(is_active=True)),
-        # Don't reload the page under someone who is filling the form in.
-        'auto_refresh': request.method == 'GET' and any(ticket.is_open for ticket in tickets),
     })
 
 

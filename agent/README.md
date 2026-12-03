@@ -105,7 +105,9 @@ to be allowed for the Pi first (ask IT; the agent can't work around it).
    `BAMBUDDY_ADMIN_USERNAME`/`BAMBUDDY_ADMIN_PASSWORD`; without them printer
    requests wait and everything else works. Printers need LAN
    Mode on and auto-updates off. There is no webhook to set up; the agent
-   reads print status from Bambuddy's queue. Pin `BAMBUDDY_VERSION` in a `.env` next to
+   reads print status from Bambuddy's queue, and each printer's progress,
+   time left and filament from its status, for the site's Queue and Printers
+   pages. Pin `BAMBUDDY_VERSION` in a `.env` next to
    `docker-compose.yml` once you have a version that works.
 3. **Config**:
    ```bash

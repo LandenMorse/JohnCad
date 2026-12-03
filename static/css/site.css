@@ -472,6 +472,36 @@ a.btn { display: inline-block; text-decoration: none; }
 .printer-facts dd { margin: 0; overflow-wrap: anywhere; }
 .printer-templates ul { list-style: none; margin: 0.3rem 0 0; padding: 0; }
 .printer-templates li::before { content: "- "; color: var(--muted-dim); }
+.alert-list { list-style: none; margin: 0.4rem 0 0; padding: 0; color: var(--danger); }
+.alert-list li::before { content: "! "; }
+.alert-list strong { color: var(--text); font-weight: 400; }
+.alert-list a { color: var(--accent); }
+
+/* A print's progress: the slicer's picture of the plate, greyed out, with the
+   printed part (the bottom --progress of it) in colour, as the layers build up.
+   Without a picture, the tinted fill alone shows the progress. */
+.print-picture {
+  --picture: none;
+  position: relative; aspect-ratio: 4 / 3; border: 1px solid var(--border);
+  background: var(--surface-raised); overflow: hidden;
+}
+.print-picture::before, .print-picture::after {
+  content: ""; position: absolute; inset: 0;
+  background: var(--picture) center / contain no-repeat;
+}
+.print-picture::before { filter: grayscale(1); opacity: 0.25; }
+.print-picture::after {
+  background-color: rgba(217, 143, 163, 0.18);
+  clip-path: inset(calc(100% - var(--progress)) 0 0 0);
+  transition: clip-path 0.6s ease;
+}
+.print-picture-label {
+  position: absolute; left: 0.5rem; bottom: 0.4rem; z-index: 1;
+  font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.03em;
+}
+.progress-bar { height: 0.35rem; background: var(--border); margin-bottom: 0.3rem; min-width: 5rem; }
+.progress-bar span { display: block; height: 100%; width: var(--progress); background: var(--accent); }
+.nav-count { color: var(--accent-ink); background: var(--accent); padding: 0 0.35rem; font-size: 0.85em; }
 
 /* /review/: one card per job */
 .job-group { margin-bottom: 2rem; }

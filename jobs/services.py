@@ -1,4 +1,5 @@
 import logging
+import math
 from datetime import timedelta
 
 from django.conf import settings
@@ -18,6 +19,29 @@ def jobs_visible_to(user):
     if user.is_superuser:
         return Job.objects.all()
     return Job.objects.filter(Q(classroom__teachers=user) | Q(user=user)).distinct()
+
+
+def estimate_queue(jobs):
+    """Queued and printing jobs, printing first, each given `minutes_left`
+    (until it is done, if every plate is cleared as soon as the print before
+    it ends; None if unknown) and `done_at`. A printing job also gets `live`,
+    its printer's status. Each printer's jobs are taken in the order given."""
+    now, ahead = timezone.now(), {}
+    jobs = sorted(jobs, key=lambda job: job.status != Job.Status.WORKING)
+    for job in jobs:
+        own = math.ceil(job.print_seconds / 60) if job.print_seconds else None
+        if job.status == Job.Status.WORKING:
+            job.live = job.printer.live if job.printer_id else None
+            left = job.live['remaining_minutes'] if job.live and job.live['busy'] else None
+            if left is None and own is not None and job.working_at:
+                left = max(own - int((now - job.working_at).total_seconds() // 60), 0)
+        else:
+            before = ahead.get(job.printer_id, 0)
+            left = None if before is None or own is None else before + own
+        ahead[job.printer_id] = left
+        job.minutes_left = left
+        job.done_at = None if left is None else now + timedelta(minutes=left)
+    return jobs
 
 
 def _template_for_approval(job, printer, template):

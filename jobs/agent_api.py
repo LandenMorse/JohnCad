@@ -23,8 +23,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from . import dispatch, printer_tickets
-from .bambuddy_client import upload_name
-from .models import AddPrinterTicket, Job, PrinterAgent
+from .bambuddy_client import clean_printer_status, upload_name
+from .models import AddPrinterTicket, Job, Printer, PrinterAgent
 
 API_VERSION = 1
 STREAM_BLOCK = 64 * 1024
@@ -117,6 +117,8 @@ def poll(request):
             {'id': job.id, 'status': job.status, 'bambuddy_queue_id': job.bambuddy_queue_id}
             for job in dispatch.agent_track_jobs(agent)
         ],
+        # Bambuddy ids of the printers to report the status of (printer_status).
+        'printers': sorted({p.bambuddy_printer_id for p in agent.printers_in_scope()}),
         # Printers teachers asked to add (/printers/). The access code is only
         # ever sent here, to an authenticated agent, while the ticket is open.
         'printer_tickets': [
@@ -342,3 +344,22 @@ def printer_ticket_failed(request, pk):
     if not printer_tickets.fail(ticket, request.agent, _text(data.get('error'))):
         return _error('This printer request is no longer open.', 409)
     return JsonResponse({'status': 'ok'})
+
+
+@require_POST
+@agent_required
+def printer_status(request):
+    """{"printers": {"<Bambuddy printer id>": {...}}}: what each printer is
+    doing now (bambuddy_client.STATUS_FIELDS), shown on /queue/ and /printers/."""
+    data = _body(request)
+    statuses = data.get('printers') if data else None
+    if not isinstance(statuses, dict):
+        return _error('printers must be an object.', 400)
+    now, updated = timezone.now(), 0
+    for printer in request.agent.printers_in_scope():
+        status = statuses.get(str(printer.bambuddy_printer_id))
+        if isinstance(status, dict):
+            updated += Printer.objects.filter(pk=printer.pk).update(
+                live_status=clean_printer_status(status), status_at=now,
+            )
+    return JsonResponse({'status': 'ok', 'updated': updated})
