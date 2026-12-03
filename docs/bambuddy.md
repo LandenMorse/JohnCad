@@ -21,8 +21,10 @@ printer Pi (Pi 3, at school): johncad-agent -> Bambuddy REST API -> Bambuddy -> 
 - The **print agent** on the printer Pi (`agent/johncad_agent.py`) polls the
   site, downloads each sliced file, uploads it to the local Bambuddy and adds
   it to the printer's queue as a staged item ("Queue Only"). Staff click
-  **Plate cleared, release next** on `/queue/`; the agent starts the print and
-  reports its status back by reading Bambuddy's queue.
+  **Plate cleared** on `/queue/` or the printer's card on `/printers/`; the
+  agent starts the print and reports its status back by reading Bambuddy's
+  queue. Clearing a plate with nothing waiting makes the next job for that
+  printer start as soon as it is queued.
 - **Adding printers** goes the same way: a teacher files a request on
   `/printers/`, the agent adds the printer to Bambuddy, waits until Bambuddy
   is connected to it, and reports its Bambuddy id; the site then creates the
@@ -40,8 +42,9 @@ printer Pi (Pi 3, at school): johncad-agent -> Bambuddy REST API -> Bambuddy -> 
   the sliced file) for the ones waiting. Not available in direct mode.
 - **Camera snapshots**: while a printer prints, the agent asks Bambuddy for a
   camera frame at most once a minute (`AGENT_SNAPSHOT_INTERVAL`) and uploads
-  it; staff see it on the printer's card. The site keeps only the latest one
-  per printer, deletes it when the print ends, and leaves it out of backups.
+  it; staff see it on the printer's card, and can ask for one when it isn't
+  printing (to check the plate is clear). The site keeps only the latest one
+  per printer and leaves it out of backups.
   Bambuddy: `POST /printers/camera/stream-token` (the API key's "Read status"
   includes camera viewing) gives a token valid 60 minutes for
   `GET /printers/{id}/camera/snapshot?token=...`, which returns a JPEG (503

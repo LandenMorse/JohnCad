@@ -32,6 +32,7 @@ Configuration is read from the environment (see johncad-agent.env.example):
   AGENT_SNAPSHOT_INTERVAL
                        seconds between camera snapshots of a printing printer
                        for the site's Printers page, default 60; 0 = none
+                       (pictures staff ask for are still taken)
   AGENT_LOG_LEVEL      default INFO
 """
 import argparse
@@ -256,7 +257,7 @@ class Agent:
             if item['id'] not in busy:
                 self.track(item)
         if work.get('printers'):
-            self.report_printer_status(work['printers'])
+            self.report_printer_status(work['printers'], set(work.get('snapshots', [])))
         # Last, because waiting for a new printer to connect can take a minute
         # and prints shouldn't wait behind it.
         tickets = work.get('printer_tickets', [])
@@ -523,10 +524,11 @@ class Agent:
             return False
         return True
 
-    def report_printer_status(self, printer_ids):
+    def report_printer_status(self, printer_ids, snapshots=()):
         """Tell the site what each printer is doing (progress, time left,
-        filament) for /queue/ and /printers/. Not kept if the site can't take
-        it: the next round sends fresher numbers."""
+        filament) for /queue/ and /printers/, with camera pictures of the
+        printing ones and of those in `snapshots` (asked for by staff). Not
+        kept if the site can't take it: the next round sends fresher numbers."""
         statuses = {}
         for printer_id in printer_ids:
             try:
@@ -537,17 +539,19 @@ class Agent:
         self.report('printers/status/', {'printers': statuses})
         for printer_id in printer_ids:
             status = statuses[str(printer_id)]
-            if status.get('connected') and status.get('state') in BUSY_STATES:
+            if printer_id in snapshots:
+                self.send_snapshot(printer_id, asked=True)
+            elif status.get('connected') and status.get('state') in BUSY_STATES:
                 self.send_snapshot(printer_id)
             else:
                 self.snapshot_at.pop(printer_id, None)
 
-    def send_snapshot(self, printer_id):
-        """A camera frame of a printing printer for the site's Printers page,
-        at most every AGENT_SNAPSHOT_INTERVAL seconds. The site keeps only the
-        latest and drops it when the print ends."""
+    def send_snapshot(self, printer_id, asked=False):
+        """A camera frame for the site's Printers page: of a printing printer
+        at most every AGENT_SNAPSHOT_INTERVAL seconds (0 = never), or one staff
+        `asked` for. The site keeps only the latest."""
         every, now = self.config.snapshot_interval, time.monotonic()
-        if every <= 0 or now - self.snapshot_at.get(printer_id, float('-inf')) < every:
+        if not asked and (every <= 0 or now - self.snapshot_at.get(printer_id, float('-inf')) < every):
             return
         self.snapshot_at[printer_id] = now      # a failed try also waits its turn
         try:

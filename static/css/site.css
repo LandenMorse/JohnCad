@@ -464,7 +464,7 @@ a.btn { display: inline-block; text-decoration: none; }
 }
 .printer-grid .card { margin-bottom: 0; }
 .printer-card { display: flex; flex-direction: column; gap: 0.9rem; }
-.printer-card .btn { margin-top: auto; align-self: flex-start; }
+.printer-card-actions { margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
 .printer-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
 .printer-card-head h3 { margin: 0; font-size: 1.5rem; font-weight: 400; text-transform: uppercase; letter-spacing: 0.02em; overflow-wrap: anywhere; }
 .printer-facts { display: grid; grid-template-columns: auto 1fr; gap: 0.15rem 0.9rem; margin: 0; }
@@ -502,7 +502,21 @@ a.btn { display: inline-block; text-decoration: none; }
   inset: auto 0 0 0; height: 4px; z-index: 1; clip-path: none;
   background: linear-gradient(90deg, var(--accent) var(--progress), var(--border) var(--progress));
 }
-.has-photo .print-picture-label { background: rgba(10, 10, 10, 0.75); padding: 0.1rem 0.4rem; bottom: 0.6rem; }
+.has-photo .print-picture-label, .camera-only .print-picture-label { background: rgba(10, 10, 10, 0.75); padding: 0.1rem 0.4rem; bottom: 0.6rem; }
+/* Waiting on the print agent: a spinner (forms with data-busy get one on submit). */
+.spinner {
+  display: inline-block; width: 0.8em; height: 0.8em; margin-right: 0.4em; vertical-align: -0.05em;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+.camera-only .is-pending { background: rgba(10, 10, 10, 0.75); padding: 0.2rem 0.5rem; }
+.camera-only:not(:has(img)) .is-pending { background: none; }
+/* Not printing: the latest camera picture, or a button to take one. */
+.camera-only::before, .camera-only::after { display: none; }
+.snapshot-action { position: absolute; top: 0.5rem; right: 0.5rem; z-index: 1; }
+.camera-only:not(:has(img)) .snapshot-action { inset: 0; display: flex; align-items: center; justify-content: center; }
 .print-picture-label {
   position: absolute; left: 0.5rem; bottom: 0.4rem; z-index: 1;
   font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.03em;

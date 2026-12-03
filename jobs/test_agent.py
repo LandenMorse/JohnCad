@@ -563,7 +563,17 @@ class AgentProgramTests(AgentTestBase):
 
         self.bambuddy.live[4]['state'] = 'FINISH'
         self.prog.run_once()
-        self.assertFalse(PrinterSnapshot.objects.exists())
+        self.assertEqual(self.bambuddy.snapshots, 2)        # none once it stops printing
+
+    def test_snapshot_staff_asked_for(self):
+        self.bambuddy.live[9] = {'connected': True, 'state': 'FINISH'}
+        Printer.objects.filter(pk=self.p1s.pk).update(snapshot_requested_at=timezone.now())
+        self.config.snapshot_interval = 0                   # asked-for pictures still come
+        self.make_agent().run_once()
+        snapshot = PrinterSnapshot.objects.get()
+        self.assertEqual((snapshot.printer_id, bytes(snapshot.image)), (self.p1s.pk, b'\xff\xd8frame1'))
+        self.make_agent().run_once()                        # answered: no second picture
+        self.assertEqual(self.bambuddy.snapshots, 1)
 
     def test_camera_failure_or_switched_off_only_skips_the_snapshot(self):
         self.bambuddy.live[4] = {'connected': True, 'state': 'RUNNING'}

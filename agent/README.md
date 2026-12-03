@@ -20,8 +20,8 @@ What the agent does each round:
 1. Sends any reports it couldn't deliver earlier (they're saved to disk, so a
    restart or an outage never makes it forget that a job was already queued).
 2. Asks the site for work (`GET /agent-api/v1/poll/`).
-3. Starts staged prints that staff released on `/queue/` ("Plate cleared,
-   release next").
+3. Starts staged prints that staff released on `/queue/` or `/printers/`
+   ("Plate cleared").
 4. Claims each waiting job, downloads its `.gcode.3mf` in 4 MB chunks
    (resuming where it stopped if the connection drops), checks the SHA-256,
    uploads it to Bambuddy and adds it to the printer's queue (staged).
@@ -108,7 +108,8 @@ to be allowed for the Pi first (ask IT; the agent can't work around it).
    reads print status from Bambuddy's queue, and each printer's progress,
    time left and filament from its status, for the site's Queue and Printers
    pages. While a printer prints, the agent also sends the site one camera
-   frame a minute (`AGENT_SNAPSHOT_INTERVAL`, 0 turns it off), so each
+   frame a minute (`AGENT_SNAPSHOT_INTERVAL`, 0 turns it off), and one
+   whenever staff ask for it on `/printers/`, so each
    printer's camera needs to be on in Bambuddy. Pin `BAMBUDDY_VERSION` in a `.env` next to
    `docker-compose.yml` once you have a version that works.
 3. **Config**:

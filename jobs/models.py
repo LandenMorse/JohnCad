@@ -147,6 +147,12 @@ class Printer(models.Model):
     # (bambuddy_client.STATUS_FIELDS). Read it through `live`.
     live_status = models.JSONField(null=True, blank=True, editable=False)
     status_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # Staff said the plate is clear while no job was waiting for it: the next
+    # job sent to this printer starts straight away (dispatch.plate_cleared).
+    plate_cleared_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # Staff asked for a camera picture (/printers/); the agent sends one on its
+    # next check-in (PrinterSnapshot.REQUEST_FOR).
+    snapshot_requested_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     objects = PrinterQuerySet.as_manager()
 
@@ -182,11 +188,16 @@ class Printer(models.Model):
             ('Offline' + (f": {live.get('error')}" if live.get('error') else ''),
              not live.get('connected')),
             ('No filament loaded', live.get('connected') and not live.get('filament')),
-            ('Plate needs clearing', live.get('plate_needs_clearing')),
             (live.get('error'), live.get('connected') and live.get('error')),
             ('Paused', state == 'PAUSE'),
         ) if show]
         return live
+
+    @property
+    def snapshot_pending(self):
+        """Staff asked for a camera picture the agent hasn't sent yet."""
+        return bool(self.snapshot_requested_at and
+                    timezone.now() - self.snapshot_requested_at < PrinterSnapshot.REQUEST_FOR)
 
     def offer_template(self, template):
         """Let teachers choose `template` for this printer; it becomes the
@@ -206,10 +217,10 @@ class Printer(models.Model):
 
 
 class PrinterSnapshot(models.Model):
-    """The latest camera frame of a printing printer, sent by the print agent
-    (AGENT_SNAPSHOT_INTERVAL). Each one replaces the last, and it is deleted
-    when the printer stops printing. Its own table so printer queries never
-    load the image; left out of backups (scripts/backup.sh)."""
+    """The latest camera frame of a printer, sent by the print agent while it
+    prints (AGENT_SNAPSHOT_INTERVAL) or when staff ask for one. Each one
+    replaces the last. Its own table so printer queries never load the image;
+    left out of backups (scripts/backup.sh)."""
     printer = models.OneToOneField(
         Printer, on_delete=models.CASCADE, primary_key=True, related_name='snapshot',
     )
@@ -218,6 +229,8 @@ class PrinterSnapshot(models.Model):
 
     # Older than this, the card no longer shows it (the agent sends one a minute).
     SHOW_FOR = timedelta(minutes=3)
+    # How long the agent keeps trying to take a picture staff asked for.
+    REQUEST_FOR = timedelta(minutes=2)
 
 
 class Job(models.Model):
