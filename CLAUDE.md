@@ -224,7 +224,17 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   by `threemf.read_estimate` when slicing, for the jobs behind it).
   `static/js/live.js` refreshes elements marked `data-live` every 15s (no
   more full-page reload on `/printers/`). The nav shows how many jobs wait
-  for review (`jobs.context_processors`). The Bambuddy status fields are from
+  for review (`jobs.context_processors`). **Camera snapshots**: while a
+  printer prints, the agent takes a frame at most every
+  `AGENT_SNAPSHOT_INTERVAL` seconds (default 60, 0 = off) with
+  `BambuddyClient.camera_snapshot()` (a camera stream token from the API key,
+  then `GET /printers/<id>/camera/snapshot?token=`) and posts the JPEG to
+  `printers/<bambuddy id>/snapshot/`. The site keeps one `PrinterSnapshot` per
+  printer (own table, so printer queries don't load it), replaced by each new
+  frame, deleted when a status report says the printer stopped printing, left
+  out of backups; staff see it on the card (`printer-snapshot`) if under 3
+  minutes old. Camera endpoints are from Bambuddy's source, not yet run
+  against a live Bambuddy. The Bambuddy status fields are from
   its source, not yet run against a live Bambuddy, and Orca's CLI may not
   write the plate picture on a headless Pi (the card then shows a plain fill).
 - **Bambuddy client** (`jobs/bambuddy_client.py`, no Django imports, shared

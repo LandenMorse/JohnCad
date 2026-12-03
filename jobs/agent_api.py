@@ -23,8 +23,10 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from . import dispatch, printer_tickets
-from .bambuddy_client import clean_printer_status, upload_name
-from .models import AddPrinterTicket, Job, Printer, PrinterAgent
+from .bambuddy_client import (
+    BUSY_STATES, JPEG_START, MAX_SNAPSHOT_BYTES, clean_printer_status, upload_name,
+)
+from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot
 
 API_VERSION = 1
 STREAM_BLOCK = 64 * 1024
@@ -359,7 +361,28 @@ def printer_status(request):
     for printer in request.agent.printers_in_scope():
         status = statuses.get(str(printer.bambuddy_printer_id))
         if isinstance(status, dict):
+            status = clean_printer_status(status)
             updated += Printer.objects.filter(pk=printer.pk).update(
-                live_status=clean_printer_status(status), status_at=now,
+                live_status=status, status_at=now,
             )
+            if not (status['connected'] and status['state'] in BUSY_STATES):
+                PrinterSnapshot.objects.filter(printer=printer).delete()
     return JsonResponse({'status': 'ok', 'updated': updated})
+
+
+@require_POST
+@agent_required
+def printer_snapshot(request, bambuddy_id):
+    """A JPEG from the camera of a printing printer (the request body). It
+    replaces the printer's last one; staff see it on /printers/."""
+    printers = request.agent.printers_in_scope().filter(bambuddy_printer_id=bambuddy_id)
+    if not printers:
+        return _error('No such printer for this agent.', 404)
+    image = request.body
+    if not image.startswith(JPEG_START) or len(image) > MAX_SNAPSHOT_BYTES:
+        return _error('The body must be a JPEG of at most 2 MB.', 400)
+    for printer in printers:
+        PrinterSnapshot.objects.update_or_create(
+            printer=printer, defaults={'image': image, 'taken_at': timezone.now()},
+        )
+    return JsonResponse({'status': 'ok'})

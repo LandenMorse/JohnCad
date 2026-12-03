@@ -107,7 +107,9 @@ to be allowed for the Pi first (ask IT; the agent can't work around it).
    Mode on and auto-updates off. There is no webhook to set up; the agent
    reads print status from Bambuddy's queue, and each printer's progress,
    time left and filament from its status, for the site's Queue and Printers
-   pages. Pin `BAMBUDDY_VERSION` in a `.env` next to
+   pages. While a printer prints, the agent also sends the site one camera
+   frame a minute (`AGENT_SNAPSHOT_INTERVAL`, 0 turns it off), so each
+   printer's camera needs to be on in Bambuddy. Pin `BAMBUDDY_VERSION` in a `.env` next to
    `docker-compose.yml` once you have a version that works.
 3. **Config**:
    ```bash

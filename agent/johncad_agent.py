@@ -29,6 +29,9 @@ Configuration is read from the environment (see johncad-agent.env.example):
   AGENT_PRINTER_CONNECT_TIMEOUT
                        seconds to wait for Bambuddy to connect to a printer a
                        teacher asked to add, default 60
+  AGENT_SNAPSHOT_INTERVAL
+                       seconds between camera snapshots of a printing printer
+                       for the site's Printers page, default 60; 0 = none
   AGENT_LOG_LEVEL      default INFO
 """
 import argparse
@@ -47,6 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import requests  # noqa: E402
 
 from jobs.bambuddy_client import (  # noqa: E402
+    BUSY_STATES,
     MISSING,
     QUEUE_STATUS_EVENTS,
     BambuddyClient,
@@ -89,6 +93,7 @@ class Config:
         self.poll_interval = float(interval) if interval else None
         self.bambuddy_timeout = int(env.get('BAMBUDDY_TIMEOUT', '60'))
         self.printer_connect_timeout = int(env.get('AGENT_PRINTER_CONNECT_TIMEOUT', '60'))
+        self.snapshot_interval = float(env.get('AGENT_SNAPSHOT_INTERVAL', '60') or 0)
         self.log_level = env.get('AGENT_LOG_LEVEL', 'INFO').upper()
 
     def problems(self):
@@ -136,7 +141,11 @@ class Home:
     def get(self, path):
         return self._json(self._send('GET', path))
 
-    def post(self, path, body=None):
+    def post(self, path, body=None, image=None):
+        """POST `body` as JSON, or `image` (JPEG bytes) as it is."""
+        if image is not None:
+            return self._json(self._send(
+                'POST', path, data=image, headers={'Content-Type': 'image/jpeg'}))
         return self._json(self._send('POST', path, json=body or {}))
 
     @staticmethod
@@ -209,6 +218,7 @@ class Agent:
         )
         self.state = state or State(config.state_dir)
         self.missing_logged = set()
+        self.snapshot_at = {}       # printer id -> time.monotonic() of the last try
         self.tickets_skipped_logged = False
 
     # -- main loop ------------------------------------------------------------
@@ -501,11 +511,11 @@ class Agent:
         if self.report(f'jobs/{job_id}/event/', body):
             log.info('Job #%s: reported %s.', job_id, event)
 
-    def report(self, path, body):
+    def report(self, path, body=None, image=None):
         """Post something the site may turn down (4xx: logged, False); an
         unreachable site raises HomeError."""
         try:
-            self.home.post(path, body)
+            self.home.post(path, body, image)
         except HomeError as exc:
             if exc.status is None or exc.status >= 500:
                 raise
@@ -525,6 +535,27 @@ class Agent:
                 log.debug('Printer %s: no status from Bambuddy: %s', printer_id, exc)
                 statuses[str(printer_id)] = {'error': f'Bambuddy has no status for it: {exc}'}
         self.report('printers/status/', {'printers': statuses})
+        for printer_id in printer_ids:
+            status = statuses[str(printer_id)]
+            if status.get('connected') and status.get('state') in BUSY_STATES:
+                self.send_snapshot(printer_id)
+            else:
+                self.snapshot_at.pop(printer_id, None)
+
+    def send_snapshot(self, printer_id):
+        """A camera frame of a printing printer for the site's Printers page,
+        at most every AGENT_SNAPSHOT_INTERVAL seconds. The site keeps only the
+        latest and drops it when the print ends."""
+        every, now = self.config.snapshot_interval, time.monotonic()
+        if every <= 0 or now - self.snapshot_at.get(printer_id, float('-inf')) < every:
+            return
+        self.snapshot_at[printer_id] = now      # a failed try also waits its turn
+        try:
+            frame = self.bambuddy.camera_snapshot(printer_id)
+        except BambuddyError as exc:
+            log.info('Printer %s: no camera snapshot: %s', printer_id, exc)
+            return
+        self.report(f'printers/{printer_id}/snapshot/', image=frame)
 
 
 def acquire_lock(state_dir):

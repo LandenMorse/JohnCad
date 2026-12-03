@@ -103,7 +103,8 @@ and files, so keep the drive somewhere private.
 `.env` is not in the backups (it holds passwords). Keep a copy of it
 somewhere safe: without `SECRET_KEY` everyone is logged out.
 
-The printer Pi's data (Bambuddy's printers and API keys, the agent's key) is
+Printer camera snapshots are left out of the database dump; they are replaced
+every minute anyway. The printer Pi's data (Bambuddy's printers and API keys, the agent's key) is
 not in these backups either; see [The printer Pi](#the-printer-pi).
 
 ## Restoring

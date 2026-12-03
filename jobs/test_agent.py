@@ -20,7 +20,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .bambuddy_client import BambuddyError, summarize_printer_status
-from .models import AddPrinterTicket, Job, Printer, PrinterAgent
+from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot
 from .tests import ReviewTestBase
 
 if sys.platform == 'win32':
@@ -367,7 +367,7 @@ class TestClientSession:
         self.calls = []
         self.fail_next = 0     # simulate dropped connections
 
-    def request(self, method, url, json=None, headers=None, timeout=None):
+    def request(self, method, url, json=None, headers=None, timeout=None, data=None):
         path = url.split('://', 1)[1].split('/', 1)[1]
         path = '/' + path
         self.calls.append((method, path, (headers or {}).get('Range')))
@@ -379,10 +379,9 @@ class TestClientSession:
         if method == 'GET':
             response = self.client.get(path, **extra)
         else:
-            response = self.client.generic(
-                method, path, data=__import__('json').dumps(json or {}),
-                content_type='application/json', **extra,
-            )
+            content_type = (headers or {}).get('Content-Type', 'application/json')
+            body = data if data is not None else __import__('json').dumps(json or {})
+            response = self.client.generic(method, path, data=body, content_type=content_type, **extra)
         return FakeResponse(response, url)
 
 
@@ -414,6 +413,7 @@ class FakeBambuddy:
         self.status_checks = 0
         self.can_manage_printers = True     # has BAMBUDDY_ADMIN_USERNAME/PASSWORD
         self.live = {}              # printer id -> raw PrinterStatus
+        self.snapshots = 0
 
     def _maybe_fail(self, what):
         if what in self.fail:
@@ -462,6 +462,11 @@ class FakeBambuddy:
         if printer_id not in self.live:
             raise BambuddyError(f'Bambuddy GET /printers/{printer_id}/status returned 404: ...')
         return summarize_printer_status(self.live[printer_id])
+
+    def camera_snapshot(self, printer_id):
+        self._maybe_fail('camera')
+        self.snapshots += 1
+        return b'\xff\xd8frame%d' % self.snapshots
 
     def delete_printer(self, printer_id):
         self._maybe_fail('delete_printer')
@@ -542,6 +547,34 @@ class AgentProgramTests(AgentTestBase):
         self.assertEqual(p1s['label'], 'Offline')
         self.assertIn('returned 404', p1s['error'])
         self.assertIn(('POST', API + 'printers/status/', None), self.session.calls)
+
+    def test_snapshots_once_a_minute_while_printing(self):
+        self.bambuddy.live[4] = {'connected': True, 'state': 'RUNNING', 'progress': 10}
+        self.bambuddy.live[9] = {'connected': True, 'state': 'IDLE'}
+        with mock.patch('johncad_agent.time.monotonic', return_value=1000.0):
+            self.prog.run_once()
+            self.prog.run_once()                # within the minute: no new frame
+        self.assertEqual(self.bambuddy.snapshots, 1)
+        snapshot = PrinterSnapshot.objects.get()
+        self.assertEqual((snapshot.printer_id, bytes(snapshot.image)), (self.x1c.pk, b'\xff\xd8frame1'))
+        with mock.patch('johncad_agent.time.monotonic', return_value=1061.0):
+            self.prog.run_once()
+        self.assertEqual(bytes(PrinterSnapshot.objects.get().image), b'\xff\xd8frame2')
+
+        self.bambuddy.live[4]['state'] = 'FINISH'
+        self.prog.run_once()
+        self.assertFalse(PrinterSnapshot.objects.exists())
+
+    def test_camera_failure_or_switched_off_only_skips_the_snapshot(self):
+        self.bambuddy.live[4] = {'connected': True, 'state': 'RUNNING'}
+        self.bambuddy.fail['camera'] = 'Bambuddy GET ... returned 503: live view starting'
+        self.prog.run_once()
+        self.assertEqual(Printer.objects.get(pk=self.x1c.pk).live['label'], 'Printing')
+        self.assertFalse(PrinterSnapshot.objects.exists())
+        del self.bambuddy.fail['camera']
+        self.config.snapshot_interval = 0
+        self.make_agent().run_once()
+        self.assertEqual(self.bambuddy.snapshots, 0)
 
     def test_unassigned_job_uses_agent_default_printer(self):
         self.sliced(printer=None)
