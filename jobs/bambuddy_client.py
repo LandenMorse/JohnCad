@@ -76,6 +76,8 @@ LOGIN_PATH = '/auth/login'
 # "state" (9 empty, 10 spool present, 11 loaded) and "exists" (None = unknown).
 NO_TRAY = 255
 SPOOL_STATES = {10, 11}
+# States in which the printer is working on a print.
+BUSY_STATES = {'PREPARE', 'RUNNING', 'PAUSE'}
 # What JohnCad keeps of a printer's status: summarize_printer_status() makes
 # it on the agent, clean_printer_status() checks it on the site.
 STATUS_FIELDS = {
@@ -83,6 +85,16 @@ STATUS_FIELDS = {
     'progress': int, 'remaining_minutes': int, 'layer': int, 'total_layers': int,
     'filament': bool, 'spools': list, 'plate_needs_clearing': bool,
 }
+
+# Camera (api/routes/camera.py at commit 960cf41): GET
+# /printers/{id}/camera/snapshot returns one JPEG frame (Bambuddy captures it,
+# up to 15 s; 503 while its own live view is starting). It takes no API key,
+# only "?token=" from POST /printers/camera/stream-token, which the API key
+# gets with "Read status" and which lasts 60 minutes.
+CAMERA_TOKEN_PATH = '/printers/camera/stream-token'
+SNAPSHOT_PATH = '/printers/{printer_id}/camera/snapshot'
+JPEG_START = b'\xff\xd8'
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
 UPLOAD_NAME = 'johncad-job-{job_id}.gcode.3mf'
 JOB_NAME_RE = re.compile(r'\bjohncad-job-(\d+)\b')
@@ -171,6 +183,7 @@ class BambuddyClient:
         self.admin_username = admin_username
         self.admin_password = admin_password
         self._token = None          # in memory only
+        self._camera_token = None
 
     @property
     def can_manage_printers(self):
@@ -329,6 +342,25 @@ class BambuddyClient:
     def printer_connected(self, printer_id):
         """True once Bambuddy has a live connection to the printer."""
         return self.printer_status(printer_id)['connected']
+
+    def camera_snapshot(self, printer_id):
+        """One JPEG frame (bytes) from the printer's camera."""
+        path = SNAPSHOT_PATH.format(printer_id=printer_id)
+        for renew in (False, True):
+            if renew or self._camera_token is None:
+                data = self._request('POST', CAMERA_TOKEN_PATH)
+                self._camera_token = data.get('token') if isinstance(data, dict) else None
+                if not self._camera_token:
+                    raise BambuddyError('Bambuddy gave no camera token.')
+            response = self._send('GET', path, {}, params={'token': self._camera_token})
+            if response.status_code not in (401, 403):
+                break           # else the token expired: get a new one, once
+        if response.status_code >= 400:
+            self._result('GET', path, response)         # raises with the detail
+        frame = response.content
+        if not frame.startswith(JPEG_START) or len(frame) > MAX_SNAPSHOT_BYTES:
+            raise BambuddyError(f'Bambuddy GET {path} did not return a JPEG of at most 2 MB.')
+        return frame
 
     def delete_printer(self, printer_id):
         """Remove a printer from Bambuddy (its print archives are kept).

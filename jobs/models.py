@@ -11,6 +11,7 @@ from django.db import models
 from django.db.models import Q
 from django.utils import timezone
 
+from .bambuddy_client import BUSY_STATES
 from .threemf import Presets, read_presets, strip_models, validate_slicer_template
 
 
@@ -153,7 +154,6 @@ class Printer(models.Model):
         'IDLE': 'Idle', 'PREPARE': 'Preparing', 'RUNNING': 'Printing', 'PAUSE': 'Paused',
         'FINISH': 'Finished', 'FAILED': 'Failed',
     }
-    BUSY_STATES = {'PREPARE', 'RUNNING', 'PAUSE'}
 
     class Meta:
         ordering = ['name']
@@ -172,7 +172,7 @@ class Printer(models.Model):
             return None
         live = dict(self.live_status)
         state = live.get('state', '')
-        live['busy'] = live.get('connected', False) and state in self.BUSY_STATES
+        live['busy'] = live.get('connected', False) and state in BUSY_STATES
         live['label'] = (self.STATE_LABELS.get(state, state.title() or 'Unknown')
                          if live.get('connected') else 'Offline')
         minutes = live.get('remaining_minutes')
@@ -203,6 +203,21 @@ class Printer(models.Model):
         self.templates.set(templates)
         self.default_template = default if default in templates else next(iter(templates), None)
         self.save(update_fields=['default_template'])
+
+
+class PrinterSnapshot(models.Model):
+    """The latest camera frame of a printing printer, sent by the print agent
+    (AGENT_SNAPSHOT_INTERVAL). Each one replaces the last, and it is deleted
+    when the printer stops printing. Its own table so printer queries never
+    load the image; left out of backups (scripts/backup.sh)."""
+    printer = models.OneToOneField(
+        Printer, on_delete=models.CASCADE, primary_key=True, related_name='snapshot',
+    )
+    image = models.BinaryField()
+    taken_at = models.DateTimeField()
+
+    # Older than this, the card no longer shows it (the agent sends one a minute).
+    SHOW_FOR = timedelta(minutes=3)
 
 
 class Job(models.Model):

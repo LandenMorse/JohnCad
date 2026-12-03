@@ -38,7 +38,8 @@ chmod 700 "$BACKUP_DIR" "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
 say "Dumping the database"
-dc exec -T db sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$tmp/db.dump"
+# Camera snapshots are left out: they are replaced every minute anyway.
+dc exec -T db sh -c 'pg_dump -Fc --exclude-table-data=jobs_printersnapshot -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$tmp/db.dump"
 [ -s "$tmp/db.dump" ] || die "The database dump is empty; backup aborted."
 
 say "Archiving uploaded files"

@@ -36,8 +36,9 @@
         </header>
         {% with live=printer.live_now %}
         {% if live.busy %}
-        <div class="print-picture" style="--progress: {{ live.progress|default:0 }}%{% if printer.current_job %}; --picture: url('{% url 'job-picture' printer.current_job.pk %}'){% endif %}"
+        <div class="print-picture{% if printer.snapshot_at %} has-photo{% endif %}" style="--progress: {{ live.progress|default:0 }}%{% if printer.current_job %}; --picture: url('{% url 'job-picture' printer.current_job.pk %}'){% endif %}"
              role="img" aria-label="{{ live.progress|default:0 }}% printed">
+            {% if printer.snapshot_at %}<img class="print-photo" src="{% url 'printer-snapshot' printer.pk %}?t={{ printer.snapshot_at|date:'U' }}" alt="" title="Camera, {{ printer.snapshot_at|timesince }} ago">{% endif %}
             <span class="print-picture-label">{{ live.progress|default:0 }}%{% if live.total_layers %} &middot; layer {{ live.layer }}/{{ live.total_layers }}{% endif %}</span>
         </div>
         {% endif %}

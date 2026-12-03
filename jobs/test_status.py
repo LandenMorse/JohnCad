@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .bambuddy_client import clean_printer_status, summarize_printer_status
-from .models import Job, Printer, PrinterAgent
+from .models import Job, Printer, PrinterAgent, PrinterSnapshot
 from .services import estimate_queue
 from .templatetags.jobs_extras import clock, duration
 from .tests import ReviewTestBase
@@ -96,7 +96,7 @@ class SlicedFileTests(SimpleTestCase):
 
 
 @override_settings(BAMBUDDY_VIA_AGENT=True, AGENT_POLL_INTERVAL=15)
-class LiveStatusTests(ReviewTestBase):
+class LiveStatusBase(ReviewTestBase):
     def setUp(self):
         self.x1c = self.make_printer('X1C', 4)
         self.p1s = self.make_printer('P1S', 9)
@@ -116,6 +116,9 @@ class LiveStatusTests(ReviewTestBase):
             status_at=timezone.now() - timedelta(seconds=age),
         )
 
+
+
+class LiveStatusTests(LiveStatusBase):
     def test_poll_lists_printers_in_scope(self):
         poll = self.client.get('/agent-api/v1/poll/', HTTP_AUTHORIZATION=f'Bearer {self.key}')
         self.assertEqual(poll.json()['printers'], [4, 9])
@@ -222,3 +225,93 @@ class LiveStatusTests(ReviewTestBase):
             last_seen_at=timezone.now() - timedelta(hours=2))
         self.client.force_login(self.teacher)
         self.assertContains(self.client.get(reverse('queue')), 'Offline</span>')
+
+
+JPEG = b'\xff\xd8\xff\xe0camera-frame'
+
+
+class CameraSnapshotClientTests(SimpleTestCase):
+    """camera_snapshot(): a camera token from the API key, reused, renewed once
+    when Bambuddy turns it down."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from .bambuddy_client import BambuddyClient
+        self.bambuddy = BambuddyClient('http://bb.test', 'key')
+        self.calls, self.tokens, self.valid = [], 0, set()
+        self.frame = JPEG
+        patcher = mock.patch('jobs.bambuddy_client.requests.request', side_effect=self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake(self, method, url, headers, timeout, **kwargs):
+        from unittest import mock
+        path = url.removeprefix('http://bb.test/api/v1')
+        self.calls.append((method, path))
+        if path == '/printers/camera/stream-token':
+            assert headers == {'X-API-Key': 'key'}
+            self.tokens += 1
+            token = f't{self.tokens}'
+            self.valid.add(token)
+            body = json.dumps({'token': token}).encode()
+            response = mock.Mock(status_code=200, content=body, text=body.decode())
+            response.json.return_value = {'token': token}
+            return response
+        ok = kwargs['params']['token'] in self.valid
+        return mock.Mock(status_code=200 if ok else 401, content=self.frame if ok else b'no',
+                         text='' if ok else 'expired')
+
+    def test_token_is_reused_and_renewed(self):
+        self.assertEqual(self.bambuddy.camera_snapshot(4), JPEG)
+        self.assertEqual(self.bambuddy.camera_snapshot(4), JPEG)
+        self.assertEqual(self.tokens, 1)
+        self.valid.clear()                                  # token expired
+        self.assertEqual(self.bambuddy.camera_snapshot(4), JPEG)
+        self.assertEqual(self.tokens, 2)
+        self.assertEqual(self.calls[-1], ('GET', '/printers/4/camera/snapshot'))
+
+    def test_not_a_jpeg(self):
+        self.frame = b'<html>'
+        with self.assertRaisesMessage(Exception, 'did not return a JPEG'):
+            self.bambuddy.camera_snapshot(4)
+
+
+class SnapshotSiteTests(LiveStatusBase):
+    def post_snapshot(self, bambuddy_id, image):
+        return self.client.post(
+            f'/agent-api/v1/printers/{bambuddy_id}/snapshot/', image, content_type='image/jpeg',
+            HTTP_AUTHORIZATION=f'Bearer {self.key}',
+        )
+
+    def test_latest_snapshot_replaces_the_last(self):
+        self.assertEqual(self.post_snapshot(4, JPEG).status_code, 200)
+        self.assertEqual(self.post_snapshot(4, JPEG + b'2').status_code, 200)
+        self.assertEqual(bytes(PrinterSnapshot.objects.get(printer=self.x1c).image), JPEG + b'2')
+        self.assertEqual(PrinterSnapshot.objects.count(), 1)
+        self.assertEqual(self.post_snapshot(4, b'GIF89a').status_code, 400)
+        self.assertEqual(self.post_snapshot(77, JPEG).status_code, 404)
+        self.agent.printers.add(self.p1s)
+        self.assertEqual(self.post_snapshot(4, JPEG).status_code, 404)    # out of scope
+
+    def test_snapshot_is_deleted_when_the_print_ends(self):
+        self.post_snapshot(4, JPEG)
+        self.post_status({'printers': {'4': summarize_printer_status(PRINTING)}})
+        self.assertTrue(PrinterSnapshot.objects.exists())
+        self.post_status({'printers': {'4': summarize_printer_status(
+            {'connected': True, 'state': 'FINISH'})}})
+        self.assertFalse(PrinterSnapshot.objects.exists())
+
+    def test_printers_page_shows_a_recent_snapshot_to_staff_only(self):
+        self.set_live(self.x1c)
+        self.post_snapshot(4, JPEG)
+        url = reverse('printer-snapshot', args=[self.x1c.pk])
+        self.client.force_login(self.teacher)
+        self.assertContains(self.client.get(reverse('printers')), f'src="{url}?t=')
+        response = self.client.get(url)
+        self.assertEqual((response['Content-Type'], response.content), ('image/jpeg', JPEG))
+
+        PrinterSnapshot.objects.update(taken_at=timezone.now() - timedelta(minutes=4))
+        self.assertNotContains(self.client.get(reverse('printers')), url)
+        self.client.force_login(self.student)
+        self.assertNotEqual(self.client.get(url).status_code, 200)

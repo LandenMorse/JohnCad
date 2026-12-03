@@ -38,6 +38,16 @@ printer Pi (Pi 3, at school): johncad-agent -> Bambuddy REST API -> Bambuddy -> 
   shows time left and an estimated finish for each job, from the printer for
   the one printing and the slicer's estimate (`Job.print_seconds`, read from
   the sliced file) for the ones waiting. Not available in direct mode.
+- **Camera snapshots**: while a printer prints, the agent asks Bambuddy for a
+  camera frame at most once a minute (`AGENT_SNAPSHOT_INTERVAL`) and uploads
+  it; staff see it on the printer's card. The site keeps only the latest one
+  per printer, deletes it when the print ends, and leaves it out of backups.
+  Bambuddy: `POST /printers/camera/stream-token` (the API key's "Read status"
+  includes camera viewing) gives a token valid 60 minutes for
+  `GET /printers/{id}/camera/snapshot?token=...`, which returns a JPEG (503
+  while Bambuddy's own live view is starting). Bambuddy captures the frame
+  itself, decoding the X1/H2 video stream with ffmpeg, which costs the printer
+  Pi a few seconds of CPU per frame.
 - Setup: [agent/README.md](../agent/README.md). Day-to-day:
   [operations.md](operations.md#the-printer-pi).
 

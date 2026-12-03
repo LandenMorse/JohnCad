@@ -8,6 +8,7 @@ from django.db.models import Count, Q, Sum
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from accounts.permissions import classes_visible_to, staff_required
@@ -17,7 +18,7 @@ from .bambuddy import BambuddyError, BambuddyNotConfigured
 from . import printer_tickets
 from .dispatch import next_staged_jobs, release_next, retry_dispatch
 from .forms import AddPrinterTicketForm, JobApprovalForm, PrinterForm, SlicerTemplateForm
-from .models import AddPrinterTicket, Job, Printer, PrinterAgent, SlicerTemplate
+from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, SlicerTemplate
 from .services import (
     approve_job, delete_job, delete_template, estimate_queue, jobs_visible_to, reject_job,
 )
@@ -216,6 +217,16 @@ def job_picture(request, pk):
     return response
 
 
+@staff_required
+def printer_snapshot(request, pk):
+    """The latest camera frame of a printing printer (sent by the agent)."""
+    snapshot = get_object_or_404(PrinterSnapshot, printer_id=pk)
+    response = HttpResponse(bytes(snapshot.image), content_type='image/jpeg')
+    # Each frame has its own URL (?t=), so a cached one is never stale.
+    response['Cache-Control'] = 'private, max-age=600'
+    return response
+
+
 TICKET_HISTORY = 25
 
 
@@ -253,9 +264,13 @@ def printers(request):
         job.printer_id: job for job in jobs_visible_to(request.user)
         .filter(status=Job.Status.WORKING).select_related('attachment', 'user')
     }
+    snapshots = dict(PrinterSnapshot.objects.filter(
+        taken_at__gte=timezone.now() - PrinterSnapshot.SHOW_FOR,
+    ).values_list('printer_id', 'taken_at'))
     for printer in printer_list:
         printer.live_now = printer.live
         printer.current_job = printing.get(printer.pk)
+        printer.snapshot_at = snapshots.get(printer.pk)
     return render(request, 'jobs/printers.html', {
         'form': form,
         'tickets': tickets,
