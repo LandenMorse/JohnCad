@@ -25,7 +25,7 @@
     <p>{% if staged.printer %}<strong>{{ staged.printer.name }}</strong> &mdash; {% endif %}Next up: <strong>{{ staged.attachment.name }}</strong> ({{ staged.user.username }}).
         {% if staged.release_requested_at %}Release requested, waiting for the print agent to start it.{% else %}Clear the build plate, then release it.{% endif %}</p>
     {% if staged.release_error %}<div class="error-detail">Last release failed: {{ staged.release_error }}</div>{% endif %}
-    {% for problem in staged.printer.live.problems %}{% if problem != 'Plate needs clearing' %}<div class="error-detail">{{ staged.printer.name }}: {{ problem }}</div>{% endif %}{% endfor %}
+    {% for problem in staged.printer.live.problems %}<div class="error-detail">{{ staged.printer.name }}: {{ problem }}</div>{% endfor %}
     {% if not staged.release_requested_at %}
     <form method="post" action="{% url 'queue-release-next' %}">
         {% csrf_token %}

@@ -174,7 +174,14 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
 - Staff see a **Plate cleared, release next** button on `/queue/`. With a
   print agent it records `Job.release_requested_at` for the agent to carry out
   (see below); in direct mode it asks Bambuddy to start the oldest staged job's
-  queue item (`dispatch.release_next` -> `POST /queue/<id>/start`).
+  queue item (`dispatch.release_next` -> `POST /queue/<id>/start`). The same
+  view backs a **Plate cleared** button on each `/printers/` card that isn't
+  printing (`dispatch.plate_cleared`): with nothing staged for that printer it
+  sets `Printer.plate_cleared_at`, and the next job dispatched to it is
+  released at once (`dispatch.start_if_plate_cleared`, one job per clear;
+  a status report that the printer is busy also clears it; the card's **Undo
+  plate cleared**, `printer-plate-undo`, takes it back until a job uses it).
+  Only with `BAMBUDDY_STAGED`.
 - **Direct-mode dispatch** (optional, `BAMBUDDY_VIA_AGENT=False`, **not used
   in production**; `jobs/dispatch.py`, `dispatch_worker` command, the
   `johncad-dispatcher` unit that `setup-site.sh` does not install): claims sliced `queued` jobs with no
@@ -215,15 +222,18 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   it to `printers/status/`; the site keeps it on `Printer.live_status` /
   `status_at` (`clean_printer_status()` again) and `Printer.live` ignores it
   once older than `agent_offline_after()`. `/printers/` cards show it, with a
-  "Needs attention" list (offline, no filament, plate to clear, errors) and a
+  "Needs attention" list (offline, no filament, errors; a plate to clear is
+  the card's Plate cleared button instead) and a
   picture of the plate (`job-picture`, `Metadata/plate_1.png` from the sliced
   file, scoped like downloads) coloured in from the bottom as it prints.
   `/queue/` shows time left and an estimated finish per job
   (`services.estimate_queue`: the printer's minutes left for the printing
   job, then the slicer's estimates, `Job.print_seconds`/`filament_grams` read
   by `threemf.read_estimate` when slicing, for the jobs behind it).
-  `static/js/live.js` refreshes elements marked `data-live` every 15s (no
-  more full-page reload on `/printers/`). The nav shows how many jobs wait
+  `static/js/live.js` refreshes elements marked `data-live` every 15s (every
+  3s while an `.is-pending` element, e.g. a picture or release waiting on the
+  agent, shows a spinner; no full-page reload on `/printers/`), and gives
+  forms marked `data-busy` a spinner and a disabled button once sent. The nav shows how many jobs wait
   for review (`jobs.context_processors`). **Camera snapshots**: while a
   printer prints, the agent takes a frame at most every
   `AGENT_SNAPSHOT_INTERVAL` seconds (default 60, 0 = off) with
@@ -231,9 +241,13 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   then `GET /printers/<id>/camera/snapshot?token=`) and posts the JPEG to
   `printers/<bambuddy id>/snapshot/`. The site keeps one `PrinterSnapshot` per
   printer (own table, so printer queries don't load it), replaced by each new
-  frame, deleted when a status report says the printer stopped printing, left
-  out of backups; staff see it on the card (`printer-snapshot`) if under 3
-  minutes old. Camera endpoints are from Bambuddy's source, not yet run
+  frame, left out of backups; staff see it on the card (`printer-snapshot`) if
+  under 3 minutes old. When a printer isn't printing its card shows that
+  picture or a **Take a picture** button (to check the plate is clear):
+  `printer-snapshot-request` sets `Printer.snapshot_requested_at`, the poll
+  lists it in `snapshots` for 2 minutes (`PrinterSnapshot.REQUEST_FOR`), the
+  agent sends a frame regardless of `AGENT_SNAPSHOT_INTERVAL`, and the upload
+  clears the request. Camera endpoints are from Bambuddy's source, not yet run
   against a live Bambuddy. The Bambuddy status fields are from
   its source, not yet run against a live Bambuddy, and Orca's CLI may not
   write the plate picture on a headless Pi (the card then shows a plain fill).

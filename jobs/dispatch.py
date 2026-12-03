@@ -17,7 +17,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import bambuddy
-from .models import Job
+from .models import Job, Printer
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,7 @@ def dispatch_claimed_job(job):
         dispatch_started_at=None,
     )
     logger.info('Job #%s sent to Bambuddy (queue item %s).', job.id, queue_id)
+    start_if_plate_cleared(job)
     return True
 
 
@@ -174,6 +175,29 @@ def release_next(printer=None):
     bambuddy.start_item(job.bambuddy_queue_id)
     Job.objects.filter(pk=job.pk).update(released_at=timezone.now())
     return job
+
+
+def plate_cleared(printer):
+    """Staff cleared `printer`'s plate: start its next staged job, or, if none
+    is waiting, start the next job that reaches it as soon as it is queued
+    (start_if_plate_cleared). Returns the released job or None."""
+    job = release_next(printer)
+    if job is None and printer is not None and settings.BAMBUDDY_STAGED:
+        Printer.objects.filter(pk=printer.pk).update(plate_cleared_at=timezone.now())
+    return job
+
+
+def start_if_plate_cleared(job):
+    """`job` was just queued in Bambuddy: if its printer's plate was cleared
+    with nothing waiting, release it now. One cleared plate starts one job."""
+    if not job.printer_id or not Printer.objects.filter(
+        pk=job.printer_id, plate_cleared_at__isnull=False,
+    ).update(plate_cleared_at=None):
+        return
+    try:
+        release_next(job.printer)
+    except (bambuddy.BambuddyNotConfigured, bambuddy.BambuddyError) as exc:
+        logger.error('Job #%s: could not start it on the cleared plate: %s', job.id, exc)
 
 
 def apply_event(job, event, detail=''):
@@ -323,6 +347,7 @@ def agent_report_dispatched(job, file_id, queue_id):
     if not updated:
         return CONFLICT
     logger.info('Job #%s sent to Bambuddy by the print agent (queue item %s).', job.id, queue_id)
+    start_if_plate_cleared(job)
     return APPLIED
 
 

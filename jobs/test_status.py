@@ -11,6 +11,7 @@ from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from . import dispatch
 from .bambuddy_client import clean_printer_status, summarize_printer_status
 from .models import Job, Printer, PrinterAgent, PrinterSnapshot
 from .services import estimate_queue
@@ -145,8 +146,9 @@ class LiveStatusTests(LiveStatusBase):
 
     def test_problems(self):
         self.set_live(self.x1c, {'connected': True, 'state': 'IDLE', 'awaiting_plate_clear': True})
+        # A plate to clear is the card's "Plate cleared" button, not a problem.
         self.assertEqual(Printer.objects.get(pk=self.x1c.pk).live['problems'],
-                         ['No filament loaded', 'Plate needs clearing'])
+                         ['No filament loaded'])
         self.set_live(self.x1c, {'connected': False})
         self.assertEqual(Printer.objects.get(pk=self.x1c.pk).live['problems'], ['Offline'])
 
@@ -294,13 +296,39 @@ class SnapshotSiteTests(LiveStatusBase):
         self.agent.printers.add(self.p1s)
         self.assertEqual(self.post_snapshot(4, JPEG).status_code, 404)    # out of scope
 
-    def test_snapshot_is_deleted_when_the_print_ends(self):
+    def test_snapshot_is_kept_when_the_print_ends(self):
+        # The last frame shows the finished print, until it is too old to show.
         self.post_snapshot(4, JPEG)
-        self.post_status({'printers': {'4': summarize_printer_status(PRINTING)}})
-        self.assertTrue(PrinterSnapshot.objects.exists())
         self.post_status({'printers': {'4': summarize_printer_status(
             {'connected': True, 'state': 'FINISH'})}})
-        self.assertFalse(PrinterSnapshot.objects.exists())
+        self.assertTrue(PrinterSnapshot.objects.exists())
+
+    def test_staff_ask_for_a_picture(self):
+        self.client.force_login(self.teacher)
+        self.set_live(self.x1c, {'connected': True, 'state': 'FINISH'})
+        request_url = reverse('printer-snapshot-request', args=[self.x1c.pk])
+        self.assertContains(self.client.get(reverse('printers')), 'Take a picture of the plate')
+        self.client.post(request_url)
+        self.assertContains(self.client.get(reverse('printers')), 'Taking a picture')
+        poll = self.client.get('/agent-api/v1/poll/', HTTP_AUTHORIZATION=f'Bearer {self.key}')
+        self.assertEqual(poll.json()['snapshots'], [4])
+
+        self.post_snapshot(4, JPEG)
+        self.assertIsNone(Printer.objects.get(pk=self.x1c.pk).snapshot_requested_at)
+        page = self.client.get(reverse('printers'))
+        self.assertContains(page, reverse('printer-snapshot', args=[self.x1c.pk]))
+        self.assertContains(page, 'New picture')
+        poll = self.client.get('/agent-api/v1/poll/', HTTP_AUTHORIZATION=f'Bearer {self.key}')
+        self.assertEqual(poll.json()['snapshots'], [])
+
+        # An unanswered request lapses, so the agent doesn't try forever.
+        Printer.objects.filter(pk=self.x1c.pk).update(
+            snapshot_requested_at=timezone.now() - PrinterSnapshot.REQUEST_FOR)
+        poll = self.client.get('/agent-api/v1/poll/', HTTP_AUTHORIZATION=f'Bearer {self.key}')
+        self.assertEqual(poll.json()['snapshots'], [])
+        self.client.force_login(self.student)
+        self.client.post(request_url)
+        self.assertFalse(Printer.objects.get(pk=self.x1c.pk).snapshot_pending)
 
     def test_printers_page_shows_a_recent_snapshot_to_staff_only(self):
         self.set_live(self.x1c)
@@ -315,3 +343,86 @@ class SnapshotSiteTests(LiveStatusBase):
         self.assertNotContains(self.client.get(reverse('printers')), url)
         self.client.force_login(self.student)
         self.assertNotEqual(self.client.get(url).status_code, 200)
+
+
+class PlateClearedTests(LiveStatusBase):
+    def clear(self, printer):
+        return self.client.post(reverse('queue-release-next'),
+                                {'printer': printer.pk, 'next': 'printers'}, follow=True)
+
+    def staged(self, **kwargs):
+        kwargs.setdefault('bambuddy_queue_id', '70')
+        return self.make_job(printer=self.x1c, status=Job.Status.QUEUED, approved_at=timezone.now(),
+                             dispatched_at=timezone.now(), **kwargs)
+
+    def test_button_only_on_printers_that_are_not_printing(self):
+        self.client.force_login(self.teacher)
+        self.set_live(self.x1c)
+        self.set_live(self.p1s, {'connected': True, 'state': 'FINISH'})
+        page = self.client.get(reverse('printers'))
+        self.assertContains(page, 'Plate cleared</button>', count=1)
+        self.assertNotContains(page, 'release the next job')
+
+    def test_releases_the_staged_job(self):
+        job = self.staged()
+        self.client.force_login(self.teacher)
+        self.assertContains(self.client.get(reverse('printers')),
+                            f'Plate cleared, start {job.attachment.name}')
+        response = self.clear(self.x1c)
+        self.assertEqual(response.redirect_chain[-1][0], reverse('printers'))
+        job.refresh_from_db()
+        self.assertIsNotNone(job.release_requested_at)
+        self.assertContains(response, f'Starting {job.attachment.name}')
+        self.assertIsNone(Printer.objects.get(pk=self.x1c.pk).plate_cleared_at)
+
+    def test_with_nothing_waiting_the_next_job_starts_on_its_own(self):
+        self.client.force_login(self.teacher)
+        response = self.clear(self.x1c)
+        self.assertContains(response, 'X1C is ready')
+        self.assertContains(response, 'the next job sent here starts straight away')
+        self.assertContains(response, 'Plate cleared</button>', count=1)     # P1S only
+
+        first, second = self.staged(bambuddy_queue_id=''), self.staged(bambuddy_queue_id='')
+        dispatch.agent_report_dispatched(first, '7', '71')
+        dispatch.agent_report_dispatched(second, '8', '72')
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertIsNotNone(first.release_requested_at)
+        self.assertIsNone(second.release_requested_at)      # one cleared plate, one job
+        self.assertIsNone(Printer.objects.get(pk=self.x1c.pk).plate_cleared_at)
+
+    def test_undo(self):
+        self.client.force_login(self.teacher)
+        undo = reverse('printer-plate-undo', args=[self.x1c.pk])
+        self.assertContains(self.clear(self.x1c), undo)
+        response = self.client.post(undo, follow=True)
+        self.assertContains(response, 'will wait for its plate to be cleared again')
+        self.assertIsNone(Printer.objects.get(pk=self.x1c.pk).plate_cleared_at)
+        job = self.staged(bambuddy_queue_id='')
+        dispatch.agent_report_dispatched(job, '7', '71')
+        job.refresh_from_db()
+        self.assertIsNone(job.release_requested_at)             # waits for a real clear
+        self.assertContains(self.client.post(undo, follow=True), 'nothing to undo')
+        self.client.force_login(self.student)
+        self.assertNotEqual(self.client.post(undo).status_code, 302)
+
+    def test_waiting_on_the_agent_is_marked_pending(self):
+        # live.js checks every 3 s instead of 15 while an .is-pending is shown.
+        self.client.force_login(self.teacher)
+        self.assertNotContains(self.client.get(reverse('printers')), 'is-pending')
+        self.staged()
+        self.assertContains(self.clear(self.x1c), 'is-pending', count=1)
+        self.client.post(reverse('printer-snapshot-request', args=[self.p1s.pk]))
+        self.assertContains(self.client.get(reverse('printers')), 'is-pending', count=2)
+
+    def test_a_print_started_elsewhere_uses_up_the_cleared_plate(self):
+        self.client.force_login(self.teacher)
+        self.clear(self.x1c)
+        self.post_status({'printers': {'4': summarize_printer_status(PRINTING)}})
+        self.assertIsNone(Printer.objects.get(pk=self.x1c.pk).plate_cleared_at)
+
+    @override_settings(BAMBUDDY_STAGED=False)
+    def test_not_kept_when_jobs_are_not_staged(self):
+        self.client.force_login(self.teacher)
+        self.assertContains(self.clear(self.x1c), 'No job is waiting')
+        self.assertIsNone(Printer.objects.get(pk=self.x1c.pk).plate_cleared_at)

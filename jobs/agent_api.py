@@ -121,6 +121,11 @@ def poll(request):
         ],
         # Bambuddy ids of the printers to report the status of (printer_status).
         'printers': sorted({p.bambuddy_printer_id for p in agent.printers_in_scope()}),
+        # Of those, the ones staff want a camera picture of now (/printers/).
+        'snapshots': sorted({
+            p.bambuddy_printer_id for p in agent.printers_in_scope()
+            .filter(snapshot_requested_at__gte=timezone.now() - PrinterSnapshot.REQUEST_FOR)
+        }),
         # Printers teachers asked to add (/printers/). The access code is only
         # ever sent here, to an authenticated agent, while the ticket is open.
         'printer_tickets': [
@@ -365,16 +370,19 @@ def printer_status(request):
             updated += Printer.objects.filter(pk=printer.pk).update(
                 live_status=status, status_at=now,
             )
-            if not (status['connected'] and status['state'] in BUSY_STATES):
-                PrinterSnapshot.objects.filter(printer=printer).delete()
+            if status['connected'] and status['state'] in BUSY_STATES:
+                # Printing something: the plate cleared earlier is used up.
+                Printer.objects.filter(pk=printer.pk, plate_cleared_at__isnull=False).update(
+                    plate_cleared_at=None)
     return JsonResponse({'status': 'ok', 'updated': updated})
 
 
 @require_POST
 @agent_required
 def printer_snapshot(request, bambuddy_id):
-    """A JPEG from the camera of a printing printer (the request body). It
-    replaces the printer's last one; staff see it on /printers/."""
+    """A JPEG from a printer's camera (the request body), sent while it
+    prints or when staff asked for one. It replaces the printer's last one;
+    staff see it on /printers/."""
     printers = request.agent.printers_in_scope().filter(bambuddy_printer_id=bambuddy_id)
     if not printers:
         return _error('No such printer for this agent.', 404)
@@ -385,4 +393,5 @@ def printer_snapshot(request, bambuddy_id):
         PrinterSnapshot.objects.update_or_create(
             printer=printer, defaults={'image': image, 'taken_at': timezone.now()},
         )
+    printers.update(snapshot_requested_at=None)
     return JsonResponse({'status': 'ok'})

@@ -16,7 +16,7 @@ from attachments.models import Attachment
 
 from .bambuddy import BambuddyError, BambuddyNotConfigured
 from . import printer_tickets
-from .dispatch import next_staged_jobs, release_next, retry_dispatch
+from .dispatch import next_staged_jobs, plate_cleared, retry_dispatch
 from .forms import AddPrinterTicketForm, JobApprovalForm, PrinterForm, SlicerTemplateForm
 from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, SlicerTemplate
 from .services import (
@@ -65,22 +65,30 @@ def queue(request):
 @staff_required
 @require_POST
 def queue_release_next(request):
-    """Staff confirm one printer's plate is clear; Bambuddy starts that
-    printer's next staged job."""
+    """Staff confirm one printer's plate is clear: Bambuddy starts that
+    printer's next staged job, or the next one to reach it if none is waiting.
+    Posted from /queue/ and from the printer cards on /printers/ (next=printers)."""
+    back = 'printers' if request.POST.get('next') == 'printers' else 'queue'
     chosen = request.POST.get('printer', '')
     printer = None
     if chosen:
         printer = Printer.objects.filter(pk=chosen).first() if chosen.isdigit() else None
         if printer is None:
             messages.error(request, 'That printer no longer exists.')
-            return redirect('queue')
+            return redirect(back)
     try:
-        job = release_next(printer)
+        job = plate_cleared(printer)
     except (BambuddyError, BambuddyNotConfigured) as exc:
         messages.error(request, f'Could not release the next job: {exc}')
-        return redirect('queue')
+        return redirect(back)
     if job is None:
-        messages.error(request, 'No job is waiting for the plate to be cleared.')
+        if printer is not None and settings.BAMBUDDY_STAGED:
+            messages.success(
+                request,
+                f'{printer.name} is ready: the next job sent to it will start straight away.',
+            )
+        else:
+            messages.error(request, 'No job is waiting for the plate to be cleared.')
     else:
         where = f' on {job.printer.name}' if job.printer_id else ''
         if settings.BAMBUDDY_VIA_AGENT:
@@ -91,7 +99,7 @@ def queue_release_next(request):
             )
         else:
             messages.success(request, f'Released "{job.attachment.name}"{where}.')
-    return redirect('queue')
+    return redirect(back)
 
 
 @staff_required
@@ -227,6 +235,31 @@ def printer_snapshot(request, pk):
     return response
 
 
+@staff_required
+@require_POST
+def printer_plate_undo(request, pk):
+    """Take back a "Plate cleared" that is still waiting for a job to arrive.
+    A job already on its way to the printer can't be called back from here."""
+    printer = get_object_or_404(Printer, pk=pk)
+    if Printer.objects.filter(pk=pk, plate_cleared_at__isnull=False).update(plate_cleared_at=None):
+        messages.success(request, f'{printer.name} will wait for its plate to be cleared again.')
+    else:
+        messages.error(request, f'{printer.name} was not waiting for a job; nothing to undo.')
+    return redirect('printers')
+
+
+@staff_required
+@require_POST
+def printer_snapshot_request(request, pk):
+    """Ask the print agent for a camera picture now, e.g. to check the plate."""
+    printer = get_object_or_404(Printer, pk=pk)
+    if not settings.BAMBUDDY_VIA_AGENT:
+        messages.error(request, 'Camera pictures come from the print agent, which is switched off.')
+    elif not printer.snapshot_pending:
+        Printer.objects.filter(pk=pk).update(snapshot_requested_at=timezone.now())
+    return redirect('printers')
+
+
 TICKET_HISTORY = 25
 
 
@@ -267,10 +300,12 @@ def printers(request):
     snapshots = dict(PrinterSnapshot.objects.filter(
         taken_at__gte=timezone.now() - PrinterSnapshot.SHOW_FOR,
     ).values_list('printer_id', 'taken_at'))
+    staged = {job.printer_id: job for job in next_staged_jobs()}
     for printer in printer_list:
         printer.live_now = printer.live
         printer.current_job = printing.get(printer.pk)
         printer.snapshot_at = snapshots.get(printer.pk)
+        printer.next_staged = staged.get(printer.pk)
     return render(request, 'jobs/printers.html', {
         'form': form,
         'tickets': tickets,
