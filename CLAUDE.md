@@ -287,8 +287,9 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
 ## Still open / not implemented
 
 - Run an add-printer ticket end to end against the real Bambuddy on the
-  printer Pi (endpoint paths, the POST response, and which API key permission
-  adding printers needs are from the docs only).
+  printer Pi (endpoint paths and the POST response are from the docs only;
+  the Bambuddy user login the agent needs for it, because Bambuddy refuses
+  printer add/delete to every API key, is from Bambuddy's source only).
 - After migration 0010 every existing printer has no template and can't be
   chosen until a teacher uploads one on `/printers/`; jobs approved but not
   yet sliced at that moment fail with "No slicer template was chosen" and need

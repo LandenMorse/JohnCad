@@ -412,6 +412,7 @@ class FakeBambuddy:
         self.deleted = []
         self.connect_new_printers = True
         self.status_checks = 0
+        self.can_manage_printers = True     # has BAMBUDDY_ADMIN_USERNAME/PASSWORD
 
     def _maybe_fail(self, what):
         if what in self.fail:
@@ -794,6 +795,23 @@ class AgentProgramTests(AgentTestBase):
         ticket.refresh_from_db()
         self.assertEqual(ticket.status, AddPrinterTicket.Status.SUCCEEDED)
         self.assertEqual(len(self.bambuddy.printers), 1)
+
+    def test_without_admin_login_tickets_wait_unclaimed(self):
+        self.bambuddy.can_manage_printers = False
+        ticket = self.printer_ticket()
+        job = self.sliced()
+        self.prog.run_once()
+        ticket.refresh_from_db()
+        self.assertEqual((ticket.status, ticket.agent), (AddPrinterTicket.Status.PENDING, None))
+        self.assertEqual(self.bambuddy.printers, {})
+        job.refresh_from_db()
+        self.assertEqual(job.bambuddy_queue_id, '500')     # jobs still go through
+
+        # Once the login is set, the next round takes it.
+        self.bambuddy.can_manage_printers = True
+        self.prog.run_once()
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, AddPrinterTicket.Status.SUCCEEDED)
 
     def test_cancelled_ticket_is_skipped(self):
         ticket = self.printer_ticket()

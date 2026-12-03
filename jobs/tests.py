@@ -569,6 +569,90 @@ class DispatchWorkerTests(DispatchTestBase):
         self.assertEqual(project_settings.BAMBUDDY_URL, 'http://127.0.0.1:8080')
 
 
+class BambuddyAdminLoginTests(TestCase):
+    """Adding/deleting printers uses a Bambuddy user's login, since Bambuddy
+    refuses those to every API key."""
+
+    def setUp(self):
+        from .bambuddy_client import BambuddyClient
+        self.client_ = BambuddyClient('http://bb.test', 'key', admin_username='agent',
+                                      admin_password='pw')
+        self.logins = 0
+        self.login_reply = None
+        self.expired = set()     # tokens Bambuddy now rejects
+        self.calls = []
+        patcher = mock.patch('jobs.bambuddy_client.requests.request', side_effect=self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def reply(status, body=None):
+        content = json.dumps(body).encode() if body is not None else b''
+        response = mock.Mock(status_code=status, content=content, text=content.decode())
+        response.json.return_value = body
+        return response
+
+    def fake(self, method, url, headers, timeout, **kwargs):
+        path = url.removeprefix('http://bb.test/api/v1')
+        self.calls.append((method, path, headers))
+        if path == '/auth/login':
+            if self.login_reply:
+                return self.login_reply
+            if kwargs['json'] != {'username': 'agent', 'password': 'pw'}:
+                return self.reply(401, {'detail': 'Incorrect username or password'})
+            self.logins += 1
+            return self.reply(200, {'access_token': f'jwt{self.logins}', 'token_type': 'bearer'})
+        if 'X-API-Key' in headers:
+            if method in ('POST', 'DELETE') and path.startswith('/printers/'):
+                return self.reply(
+                    403, {'detail': 'API keys cannot be used for administrative operations'})
+            return self.reply(200, [])
+        token = headers.get('Authorization', '').removeprefix('Bearer ')
+        if not token or token in self.expired:
+            return self.reply(401, {'detail': 'Could not validate credentials'})
+        return self.reply(200, {'id': 7})
+
+    def test_add_and_delete_printer_use_the_login_once(self):
+        self.client_.add_printer('X1C', '10.0.0.5', 'CODE', 'SERIAL')
+        self.client_.delete_printer(7)
+        self.assertEqual(self.logins, 1)
+        self.assertEqual(
+            [(m, p, h) for m, p, h in self.calls if p != '/auth/login'],
+            [('POST', '/printers/', {'Authorization': 'Bearer jwt1'}),
+             ('DELETE', '/printers/7', {'Authorization': 'Bearer jwt1'})],
+        )
+
+    def test_reads_still_use_the_api_key(self):
+        self.assertIsNone(self.client_.find_printer_id('SERIAL'))
+        self.assertEqual(self.calls, [('GET', '/printers/', {'X-API-Key': 'key'})])
+        self.assertEqual(self.logins, 0)
+
+    def test_expired_token_logs_in_again(self):
+        self.client_.add_printer('X1C', '10.0.0.5', 'CODE', 'SERIAL')
+        self.expired.add('jwt1')
+        self.client_.add_printer('X1C', '10.0.0.5', 'CODE', 'SERIAL')
+        self.assertEqual(self.logins, 2)
+        self.assertEqual(self.calls[-1][2], {'Authorization': 'Bearer jwt2'})
+
+    def test_wrong_password(self):
+        self.client_.admin_password = 'nope'
+        with self.assertRaisesMessage(BambuddyError, 'refused the login for "agent"'):
+            self.client_.add_printer('X1C', '10.0.0.5', 'CODE', 'SERIAL')
+
+    def test_two_factor_user_is_refused_clearly(self):
+        self.login_reply = self.reply(200, {'requires_2fa': True, 'pre_auth_token': 'x'})
+        with self.assertRaisesMessage(BambuddyError, 'two-factor login'):
+            self.client_.add_printer('X1C', '10.0.0.5', 'CODE', 'SERIAL')
+
+    def test_without_a_login_adding_is_not_configured(self):
+        from .bambuddy_client import BambuddyClient, BambuddyNotConfigured
+        client = BambuddyClient('http://bb.test', 'key')
+        self.assertFalse(client.can_manage_printers)
+        with self.assertRaises(BambuddyNotConfigured):
+            client.add_printer('X1C', '10.0.0.5', 'CODE', 'SERIAL')
+        self.assertEqual(self.calls, [])
+
+
 class WebhookTests(DispatchTestBase):
     url = '/api/bambuddy/webhook/'
 

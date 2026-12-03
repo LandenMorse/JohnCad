@@ -77,8 +77,14 @@ live Bambuddy through the agent:
   affected.
 - API base `/api/v1`. Key sent as `X-API-Key` (or `Authorization: Bearer
   bb_...`). The key needs **Manage library** (upload), **Add to queue**
-  (enqueue and start) and **Read status** (polling), plus permission to add
-  and remove printers. Not Control Printer.
+  (enqueue and start) and **Read status** (polling), for all printers. Not
+  Control Printer. Bambuddy never lets an API key add, change or delete a
+  printer (403 "API keys cannot be used for administrative operations"), so
+  the agent does those as a Bambuddy user: `POST /auth/login` with
+  `{"username", "password"}` returns `access_token`, sent as
+  `Authorization: Bearer`, valid 24h; the agent logs in again on a 401. The
+  user (`BAMBUDDY_ADMIN_USERNAME`/`PASSWORD`) needs printers create, delete
+  and read, and no two-factor login.
 - Printers (from the [API reference](https://wiki.bambuddy.cool/reference/api/),
   read 2026-11-13; **not yet run against a live Bambuddy**): add with
   `POST /printers` and `{"name", "ip_address", "access_code",
