@@ -32,6 +32,11 @@ UPLOAD_FIELD = 'file'
 QUEUE_PATH = '/queue/'
 QUEUE_ITEM_PATH = '/queue/{item_id}'
 START_PATH = '/queue/{item_id}/start'
+# POST /queue/{id}/cancel marks a pending item (staged or not) "cancelled";
+# 400 for any other status, 404 if it's gone. Covered by the API key's "Add
+# to queue" (print_queue.py on main, read 2026-12-04; not yet run against a
+# live Bambuddy).
+CANCEL_PATH = '/queue/{item_id}/cancel'
 
 # PrintQueueItem.status: pending, printing, completed, failed, skipped,
 # cancelled. Used for status polling; "pending" maps to no event.
@@ -79,9 +84,12 @@ SPOOL_STATES = {10, 11}
 # States in which the printer is working on a print.
 BUSY_STATES = {'PREPARE', 'RUNNING', 'PAUSE'}
 # What JohnCad keeps of a printer's status: summarize_printer_status() makes
-# it on the agent, clean_printer_status() checks it on the site.
+# it on the agent, clean_printer_status() checks it on the site. `print_name`
+# is the printer's subtask name and `print_file` its gcode_file (a path such
+# as "/Metadata/plate_1.gcode", or the .3mf name on some firmware): together
+# they tell a JohnCad job (johncad-job-<id>) from a print started elsewhere.
 STATUS_FIELDS = {
-    'connected': bool, 'state': str, 'print_name': str, 'error': str,
+    'connected': bool, 'state': str, 'print_name': str, 'print_file': str, 'error': str,
     'progress': int, 'remaining_minutes': int, 'layer': int, 'total_layers': int,
     'filament': bool, 'spools': list, 'plate_needs_clearing': bool,
 }
@@ -96,12 +104,73 @@ SNAPSHOT_PATH = '/printers/{printer_id}/camera/snapshot'
 JPEG_START = b'\xff\xd8'
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
+# Print archives (archives.py on main, read 2026-12-04; not yet run against a
+# live Bambuddy): every print a printer runs, however it was started. GET
+# /archives/?limit= returns a bare list, newest first, each with "id",
+# "printer_id", "print_name", "filename", "status" and "started_at" (naive
+# ISO, UTC). Needs the key's "Read status".
+ARCHIVES_PATH = '/archives/'
+ARCHIVE_LIMIT = 50
+# What JohnCad keeps of an archive: summarize_archive() on the agent,
+# clean_print_run() on the site.
+RUN_FIELDS = ('id', 'printer_id', 'name', 'file', 'status', 'started_at')
+RUN_STATUS_EVENTS = {
+    'printing': 'started',
+    'completed': 'completed',
+    'failed': 'failed',
+    'aborted': 'failed',
+    'cancelled': 'failed',
+}
+
 UPLOAD_NAME = 'johncad-job-{job_id}.gcode.3mf'
 JOB_NAME_RE = re.compile(r'\bjohncad-job-(\d+)\b')
 
 
 def upload_name(job_id):
     return UPLOAD_NAME.format(job_id=job_id)
+
+
+def job_id_from_names(*names):
+    """The JohnCad job id in a print's name or file (johncad-job-<id>; the
+    printer may report it as johncad-job-5, johncad-job-5.3mf, ...), or None
+    for a print that isn't a JohnCad job."""
+    for name in names:
+        match = JOB_NAME_RE.search(str(name or ''))
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def summarize_archive(data):
+    """The part of a Bambuddy print archive JohnCad keeps, or None if it
+    isn't one."""
+    if not isinstance(data, dict):
+        return None
+    run = clean_print_run({
+        'id': data.get('id'),
+        'printer_id': data.get('printer_id'),
+        'name': data.get('print_name'),
+        'file': data.get('filename'),
+        'status': data.get('status'),
+        'started_at': data.get('started_at'),
+    })
+    return run if run['id'] is not None else None
+
+
+def clean_print_run(data):
+    """`data` reduced to RUN_FIELDS: ids as ints (None if not), text short,
+    times left as the strings Bambuddy sent (the site parses them)."""
+    data = data if isinstance(data, dict) else {}
+    clean = {}
+    for name in RUN_FIELDS:
+        value = data.get(name)
+        if name in ('id', 'printer_id'):
+            value = as_int(value)
+            clean[name] = value if isinstance(value, int) and value > 0 else None
+        else:
+            clean[name] = str(value or '').strip()[:200]
+    clean['status'] = clean['status'].lower()
+    return clean
 
 
 class BambuddyNotConfigured(Exception):
@@ -138,6 +207,7 @@ def summarize_printer_status(data):
         'connected': data.get('connected') is True,
         'state': data.get('state'),
         'print_name': data.get('subtask_name'),
+        'print_file': data.get('gcode_file'),
         'error': next((e for e in errors if e), ''),
         'progress': data.get('progress'),
         'remaining_minutes': data.get('remaining_time'),
@@ -279,6 +349,29 @@ class BambuddyClient:
         400 if the item is no longer pending; both raise BambuddyError.
         """
         self._request('POST', START_PATH.format(item_id=queue_id))
+
+    def cancel_item(self, queue_id):
+        """Cancel a pending queue item so it can't be started any more.
+        Returns True if this cancelled it, False if it was no longer pending
+        (printing, done or gone). A refusal is checked by reading the item:
+        if it is still pending (e.g. this Bambuddy has no cancel route, which
+        is a 404 too) BambuddyError is raised, so the cancel is retried."""
+        try:
+            self._request('POST', CANCEL_PATH.format(item_id=queue_id))
+        except BambuddyError as exc:
+            if ' returned 400:' not in str(exc) and ' returned 404:' not in str(exc):
+                raise
+            if self.queue_item_status(queue_id) == 'pending':
+                raise BambuddyError(f'Queue item {queue_id} is still pending: {exc}') from exc
+            return False
+        return True
+
+    def recent_archives(self, limit=ARCHIVE_LIMIT):
+        """summarize_archive() of the newest print archives, all printers."""
+        data = self._request('GET', ARCHIVES_PATH, params={'limit': limit})
+        if not isinstance(data, list):
+            raise BambuddyError(f'Bambuddy archive list is not a list: {data!r}'[:500])
+        return [run for run in map(summarize_archive, data) if run is not None]
 
     def queue_item(self, queue_id):
         """(status, reason) of a queue item: its raw status (lowercase), or

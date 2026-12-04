@@ -22,9 +22,9 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from . import dispatch, printer_tickets
+from . import dispatch, printer_activity, printer_tickets
 from .bambuddy_client import (
-    BUSY_STATES, JPEG_START, MAX_SNAPSHOT_BYTES, clean_printer_status, upload_name,
+    JPEG_START, MAX_SNAPSHOT_BYTES, clean_printer_status, upload_name,
 )
 from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot
 
@@ -111,6 +111,11 @@ def poll(request):
             }
             for job in dispatch.agent_dispatch_jobs(agent)
         ],
+        # Leftover queue items of jobs printed some other way, to cancel.
+        'cancel': [
+            {'id': job.id, 'bambuddy_queue_id': job.cancel_queue_id}
+            for job in printer_activity.agent_cancel_jobs(agent)
+        ],
         'release': [
             {'id': job.id, 'bambuddy_queue_id': job.bambuddy_queue_id}
             for job in dispatch.agent_release_jobs(agent)
@@ -121,6 +126,8 @@ def poll(request):
         ],
         # Bambuddy ids of the printers to report the status of (printer_status).
         'printers': sorted({p.bambuddy_printer_id for p in agent.printers_in_scope()}),
+        # Also send Bambuddy's print archives of those printers (print_runs).
+        'print_runs': True,
         # Of those, the ones staff want a camera picture of now (/printers/).
         'snapshots': sorted({
             p.bambuddy_printer_id for p in agent.printers_in_scope()
@@ -367,14 +374,45 @@ def printer_status(request):
         status = statuses.get(str(printer.bambuddy_printer_id))
         if isinstance(status, dict):
             status = clean_printer_status(status)
+            previous = printer.live_status
             updated += Printer.objects.filter(pk=printer.pk).update(
                 live_status=status, status_at=now,
             )
-            if status['connected'] and status['state'] in BUSY_STATES:
-                # Printing something: the plate cleared earlier is used up.
-                Printer.objects.filter(pk=printer.pk, plate_cleared_at__isnull=False).update(
-                    plate_cleared_at=None)
+            # A job printed outside its queue item, a print that used up a
+            # cleared plate, ...
+            printer_activity.record_status(printer, previous, status)
     return JsonResponse({'status': 'ok', 'updated': updated})
+
+
+MAX_RUNS = 200
+
+
+@require_POST
+@agent_required
+def print_runs(request):
+    """{"runs": [...]}: Bambuddy's print archives of the agent's printers
+    (bambuddy_client.RUN_FIELDS), new or changed since last sent, oldest
+    first. Every print the printers ran, however it was started."""
+    data = _body(request)
+    runs = data.get('runs') if data else None
+    if not isinstance(runs, list):
+        return _error('runs must be a list.', 400)
+    kept = printer_activity.record_runs(request.agent, runs[-MAX_RUNS:])
+    return JsonResponse({'status': 'ok', 'kept': kept})
+
+
+@require_POST
+@agent_required
+def queue_item_cancelled(request, pk):
+    """{"bambuddy_queue_id"}: the agent cancelled the job's leftover queue
+    item (or Bambuddy no longer had it pending)."""
+    job = _agent_job(request, pk)
+    data = _body(request)
+    if data is None:
+        return _error('Body must be a JSON object.', 400)
+    if not printer_activity.queue_item_cancelled(job, _text(data.get('bambuddy_queue_id'))[:64]):
+        return _error('That queue item was not waiting to be cancelled.', 409)
+    return JsonResponse({'status': 'ok'})
 
 
 @require_POST

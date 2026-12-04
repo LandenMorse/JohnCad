@@ -40,6 +40,32 @@ printer Pi (Pi 3, at school): johncad-agent -> Bambuddy REST API -> Bambuddy -> 
   shows time left and an estimated finish for each job, from the printer for
   the one printing and the slicer's estimate (`Job.print_seconds`, read from
   the sliced file) for the ones waiting. Not available in direct mode.
+- **Prints started outside JohnCad** (on a printer's screen, or in
+  Bambuddy): the site follows what the printers actually do
+  (`jobs/printer_activity.py`).
+  - The status report includes the printer's `subtask_name` and
+    `gcode_file`. A print named `johncad-job-<id>` is that job, anything
+    else is "not from JohnCad": shown on the card and on `/queue/`, and
+    counted ahead of the JohnCad jobs in the time estimates.
+  - Each round the agent also sends Bambuddy's newest print archives
+    (`GET /archives/?limit=50`, every print however it was started) that
+    are new or changed to `printers/runs/`; the site keeps them as
+    `PrintRun` (90 days, last 3 on each card). That catches prints that
+    start and end between two rounds.
+  - A JohnCad job printed without its staged queue item (e.g. reprinted
+    from the printer's screen) still goes to working/finished/failed, and
+    its queue item is cancelled (`POST /queue/{id}/cancel`, via the poll's
+    `cancel` list and `jobs/<id>/queue-item-cancelled/`) so it can't print
+    twice.
+  - **Release guard**: the agent is only told to start a staged job on a
+    printer whose last status says it is connected and not printing.
+    "Plate cleared" is refused while a printer prints, and any print that
+    starts after it (seen in the status or the archive) cancels it and any
+    release still waiting, with a note to clear the plate again.
+  - The archive endpoint and fields, the cancel endpoint and `gcode_file`
+    are from Bambuddy's source (main, read 2026-12-04), **not yet run
+    against a live Bambuddy**; check them with one print started on a
+    printer's screen.
 - **Camera snapshots**: while a printer prints, the agent asks Bambuddy for a
   camera frame at most once a minute (`AGENT_SNAPSHOT_INTERVAL`) and uploads
   it; staff see it on the printer's card, and can ask for one when it isn't
@@ -89,6 +115,7 @@ site Pi itself and the site talks to it directly, with no agent
 | `jobs/dispatch.py` | Job state changes: direct dispatch, status sync, release-next, and the agent's claim/report calls |
 | `agent/johncad_agent.py` | The print agent |
 | `jobs/printer_tickets.py` | Add-printer ticket state changes (claim, complete, fail, cancel) |
+| `jobs/printer_activity.py` | Jobs and cleared plates kept in line with what the printers print (status and print archive) |
 | `jobs/bambuddy.py`, `api_views.py` | Direct mode only: Django wrapper and webhook |
 
 ## Bambuddy API facts

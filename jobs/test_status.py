@@ -50,7 +50,8 @@ class StatusSummaryTests(SimpleTestCase):
     def test_printing_with_an_ams_spool(self):
         status = summarize_printer_status(PRINTING)
         self.assertEqual(status, {
-            'connected': True, 'state': 'RUNNING', 'print_name': 'johncad-job-3', 'error': '',
+            'connected': True, 'state': 'RUNNING', 'print_name': 'johncad-job-3',
+            'print_file': '', 'error': '',
             'progress': 42, 'remaining_minutes': 75, 'layer': 12, 'total_layers': 140,
             'filament': True, 'spools': ['PLA Basic'], 'plate_needs_clearing': False,
         })
@@ -157,9 +158,13 @@ class LiveStatusTests(LiveStatusBase):
         return self.make_job(printer=printer, print_seconds=seconds,
                              approved_at=timezone.now(), **kwargs)
 
+    def printing_job(self, job):
+        """The X1C is printing `job` (PRINTING, under the job's name)."""
+        self.set_live(self.x1c, {**PRINTING, 'subtask_name': f'johncad-job-{job.pk}'})
+
     def test_estimate_queue(self):
-        self.set_live(self.x1c)
         printing = self.queued(self.x1c, 7200, status=Job.Status.WORKING, working_at=timezone.now())
+        self.printing_job(printing)
         first = self.queued(self.x1c, 1800)
         unknown = self.queued(self.x1c, None)
         after_unknown = self.queued(self.x1c, 600)
@@ -178,8 +183,8 @@ class LiveStatusTests(LiveStatusBase):
         self.assertEqual(estimate_queue([job])[0].minutes_left, 40)
 
     def test_queue_page_shows_time_left(self):
-        self.set_live(self.x1c)
-        self.queued(self.x1c, 3600, status=Job.Status.WORKING, working_at=timezone.now())
+        self.printing_job(
+            self.queued(self.x1c, 3600, status=Job.Status.WORKING, working_at=timezone.now()))
         self.queued(self.x1c, 1800)
         self.client.force_login(self.student)
         response = self.client.get(reverse('queue'))
@@ -188,9 +193,9 @@ class LiveStatusTests(LiveStatusBase):
         self.assertContains(response, '~1h 45m')
 
     def test_printers_page_shows_live_status_and_picture(self):
-        self.set_live(self.x1c)
         self.set_live(self.p1s, {'connected': True, 'state': 'IDLE', 'tray_now': 255})
         job = self.queued(self.x1c, 3600, status=Job.Status.WORKING, working_at=timezone.now())
+        self.printing_job(job)
         job.sliced_file.save('job.gcode.3mf', ContentFile(sliced_3mf()))
         self.queued(self.p1s, 1800)
         self.client.force_login(self.teacher)

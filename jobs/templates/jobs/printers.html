@@ -34,7 +34,7 @@
             {% elif not printer.templates.all %}<span class="status-badge status-rejected">Needs a template</span>
             {% else %}<span class="status-badge status-finished">Ready</span>{% endif %}
         </header>
-        {% with live=printer.live_now %}
+        {% with live=printer.live %}
         {% if live.busy %}
         <div class="print-picture{% if printer.snapshot_at %} has-photo{% endif %}" style="--progress: {{ live.progress|default:0 }}%{% if printer.current_job %}; --picture: url('{% url 'job-picture' printer.current_job.pk %}'){% endif %}"
              role="img" aria-label="{{ live.progress|default:0 }}% printed">
@@ -59,7 +59,7 @@
                 {% if live.error %}<div class="error-detail">{{ live.error }}</div>{% endif %}</dd>
             {% if live.busy %}
             <dt>Printing</dt>
-            <dd>{% if printer.current_job %}{{ printer.current_job.attachment.name }}<div class="cell-sub">{{ printer.current_job.user.username }}</div>{% else %}{{ live.print_name|default:"—" }}{% endif %}</dd>
+            <dd>{% if printer.current_job %}{{ printer.current_job.attachment.name }}<div class="cell-sub">{{ printer.current_job.user.username }}</div>{% else %}{{ live.print_name|default:live.print_file|default:"—" }}{% if live.outside %}<div class="cell-sub">Not from JohnCad (started on the printer or in Bambuddy)</div>{% endif %}{% endif %}</dd>
             <dt>Time left</dt>
             <dd>{% if live.remaining_minutes is not None %}{{ live.remaining_minutes|duration }}<div class="cell-sub">done {{ live.finishes_at|clock }}</div>{% else %}—{% endif %}</dd>
             {% endif %}
@@ -86,11 +86,22 @@
                 {% endfor %}
             </ul>
         </div>
+        {% if printer.recent_runs %}
+        <div class="printer-templates">
+            <div class="stat-label">Recent prints</div>
+            <ul>
+                {% for run in printer.recent_runs %}
+                <li>{% if run.visible_job %}{{ run.visible_job.attachment.name }} <span class="cell-sub">({{ run.visible_job.user.username }})</span>{% elif run.job_id %}A JohnCad job{% else %}{{ run.name|default:"Untitled" }} <span class="cell-sub">(not from JohnCad)</span>{% endif %}
+                    <div class="cell-sub">{{ run.status_label }}{% if run.started_at %}, {{ run.started_at|date:"D H:i" }}{% endif %}</div></li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
         {% endwith %}
         <div class="printer-card-actions">
-            {% if not printer.is_active or printer.live_now.busy %}
+            {% if not printer.is_active or printer.live.busy %}
             {% elif printer.next_staged.release_requested_at %}
-            <span class="cell-sub is-pending"><span class="spinner"></span>Starting {{ printer.next_staged.attachment.name }}&hellip; waiting for the print agent</span>
+            <span class="cell-sub is-pending"><span class="spinner"></span>Starting {{ printer.next_staged.attachment.name }}&hellip; waiting for the print agent{% if printer.release_hold %} ({{ printer.release_hold }}){% endif %}</span>
             {% elif printer.plate_cleared_at and not printer.next_staged %}
             <span class="cell-sub">Plate clear: the next job sent here starts straight away.</span>
             <form method="post" action="{% url 'printer-plate-undo' printer.pk %}" data-busy="Undoing">
