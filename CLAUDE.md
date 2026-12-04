@@ -207,7 +207,8 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   state dir. "Release next" only sets `Job.release_requested_at`; the agent
   starts it and reports `released` or `release-failed` (`Job.release_error`,
   shown on `/queue/`). Print status comes from the agent reading Bambuddy's
-  queue (`event`), not the webhook. `PrinterAgent` model (`/admin/`, or
+  queue (`event`), the printer's status and Bambuddy's print archive (see
+  "Prints started outside JohnCad"), not the webhook. `PrinterAgent` model (`/admin/`, or
   `manage.py create_agent_key`): key `jca_...` stored as SHA-256, revocable,
   optional printer scope. The API 404s unless agent mode is on, and the
   `dispatch_worker` idles in agent mode. Under `/agent-api/`, not `/api/`, so
@@ -251,6 +252,18 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   against a live Bambuddy. The Bambuddy status fields are from
   its source, not yet run against a live Bambuddy, and Orca's CLI may not
   write the plate picture on a headless Pi (the card then shows a plain fill).
+- **Prints started outside JohnCad** (agent mode; teachers also print from
+  the printer screen and Bambuddy's UI; details in `docs/bambuddy.md`):
+  `jobs/printer_activity.py` matches the printer's status (`print_name`,
+  `print_file`) and Bambuddy's print archive (`PrintRun`) against
+  `johncad-job-<id>`; anything else is `live['outside']`. A job printed
+  without its released queue item still moves on, and the item goes to
+  `Job.cancel_queue_id` for the agent to cancel. Job events apply only on a
+  change (busy -> FINISH/FAILED, or a new/changed archive started after
+  `dispatched_at`), so a Retry isn't undone. **Release guard**: the agent
+  only releases on a printer whose `release_hold` is '' (fresh status,
+  connected, idle); any other print voids a Plate cleared or waiting
+  release.
 - **Bambuddy client** (`jobs/bambuddy_client.py`, no Django imports, shared
   with the agent; `jobs/bambuddy.py` wraps it with settings and parses the
   webhook): every Bambuddy API detail lives here as constants, checked against Bambuddy's source (commit `98ecaf5`,
@@ -329,6 +342,13 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
 | `rejected` | Admin                               | Declined instead of approved; terminal |
 
 ## Still open / not implemented
+
+- Check the outside-print handling on the printer Pi: start a short print
+  from a printer's screen and confirm its `subtask_name`/`gcode_file`, that
+  an archive appears in `GET /archives/` (and its time format), and that
+  `POST /queue/<id>/cancel` cancels a staged item with the agent's API key.
+  Pushing changes over Bambuddy's WebSocket (`/api/v1/ws`) instead of the
+  15 s poll is not done.
 
 - Run an add-printer ticket end to end against the real Bambuddy on the
   printer Pi (endpoint paths and the POST response are from the docs only;

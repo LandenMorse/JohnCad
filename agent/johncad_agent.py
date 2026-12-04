@@ -220,6 +220,7 @@ class Agent:
         self.state = state or State(config.state_dir)
         self.missing_logged = set()
         self.snapshot_at = {}       # printer id -> time.monotonic() of the last try
+        self.runs_sent = {}         # Bambuddy archive id -> the run as last sent (newest 50)
         self.tickets_skipped_logged = False
 
     # -- main loop ------------------------------------------------------------
@@ -246,6 +247,9 @@ class Agent:
         self.flush_outbox()
         work = self.home.get('poll/')
         busy = self.state.busy_jobs()
+        for item in work.get('cancel', []):
+            if item['id'] not in busy:
+                self.cancel_queue_item(item)
         for item in work.get('release', []):
             if item['id'] not in busy:
                 self.release(item)
@@ -258,6 +262,8 @@ class Agent:
                 self.track(item)
         if work.get('printers'):
             self.report_printer_status(work['printers'], set(work.get('snapshots', [])))
+            if work.get('print_runs'):
+                self.report_print_runs(work['printers'])
         # Last, because waiting for a new printer to connect can take a minute
         # and prints shouldn't wait behind it.
         tickets = work.get('printer_tickets', [])
@@ -489,6 +495,21 @@ class Agent:
         log.info('Job #%s released (queue item %s).', job_id, queue_id)
         self.state.queue_report(job_id, f'jobs/{job_id}/released/', {})
 
+    def cancel_queue_item(self, item):
+        """The job was printed without its staged queue item (e.g. started
+        from the printer's screen): cancel the item so it can't print the job
+        a second time."""
+        job_id, queue_id = item['id'], item['bambuddy_queue_id']
+        try:
+            cancelled = self.bambuddy.cancel_item(queue_id)
+        except BambuddyError as exc:
+            log.warning('Job #%s: could not cancel queue item %s: %s', job_id, queue_id, exc)
+            return
+        log.info('Job #%s: queue item %s %s.', job_id, queue_id,
+                 'cancelled' if cancelled else 'was no longer pending')
+        self.state.queue_report(job_id, f'jobs/{job_id}/queue-item-cancelled/',
+                                {'bambuddy_queue_id': queue_id})
+
     def track(self, item):
         job_id, queue_id = item['id'], item['bambuddy_queue_id']
         try:
@@ -545,6 +566,25 @@ class Agent:
                 self.send_snapshot(printer_id)
             else:
                 self.snapshot_at.pop(printer_id, None)
+
+    def report_print_runs(self, printer_ids):
+        """Send the site Bambuddy's newest print archives of these printers
+        that are new or changed since last sent: every print, including ones
+        started on a printer's screen and ones that started and ended between
+        two rounds. After a restart they are all sent again; the site keeps
+        one row per archive."""
+        try:
+            runs = self.bambuddy.recent_archives()
+        except BambuddyError as exc:
+            log.debug('No print archives from Bambuddy: %s', exc)
+            return
+        wanted = set(printer_ids)
+        runs = [run for run in runs if run['printer_id'] in wanted]
+        # Oldest first, so the site sees prints in the order they happened.
+        changed = [run for run in reversed(runs) if self.runs_sent.get(run['id']) != run]
+        if changed:
+            self.report('printers/runs/', {'runs': changed})   # 4xx: not retried
+        self.runs_sent = {run['id']: run for run in runs}
 
     def send_snapshot(self, printer_id, asked=False):
         """A camera frame for the site's Printers page: of a printing printer

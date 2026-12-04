@@ -97,7 +97,10 @@ to be allowed for the Pi first (ask IT; the agent can't work around it).
    database, which you don't start here). Open `http://<printer pi>:8080` and
    create an API key (Settings > API keys) with **Manage library**, **Add to
    queue** and **Read status**, for all printers (a key limited to some
-   printers can't see the ones teachers add later). Bambuddy never lets an
+   printers can't see the ones teachers add later). "Add to queue" also lets
+   the agent cancel a staged item whose job was printed another way, and
+   "Read status" lets it read the print archive, so the site sees prints
+   started on a printer's screen. Bambuddy never lets an
    API key add or delete printers, so for the printers teachers request on
    the site's Printers page also create a Bambuddy **user** for the agent, in
    a group with only the printers create, delete and read permissions, with

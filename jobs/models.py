@@ -10,8 +10,9 @@ from django.core.validators import FileExtensionValidator, RegexValidator
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.functional import cached_property
 
-from .bambuddy_client import BUSY_STATES
+from .bambuddy_client import BUSY_STATES, job_id_from_names
 from .threemf import Presets, read_presets, strip_models, validate_slicer_template
 
 
@@ -167,11 +168,15 @@ class Printer(models.Model):
     def __str__(self):
         return self.name
 
-    @property
+    @cached_property
     def live(self):
         """The agent's latest status for this printer, or None if there is
         none or it is out of date. Adds `label` (Printing, Offline, ...),
-        `busy`, `finishes_at` and `problems` (what a teacher should look at)."""
+        `busy`, `job_id` (the JohnCad job it is printing, if it is one),
+        `outside` (busy with a print that isn't a JohnCad job, e.g. one a
+        teacher started on the printer's screen), `finishes_at` and
+        `problems` (what a teacher should look at). Worked out once per
+        object."""
         if not self.live_status or not self.status_at:
             return None
         if (timezone.now() - self.status_at).total_seconds() > agent_offline_after():
@@ -179,6 +184,11 @@ class Printer(models.Model):
         live = dict(self.live_status)
         state = live.get('state', '')
         live['busy'] = live.get('connected', False) and state in BUSY_STATES
+        live['job_id'] = job_id_from_names(live.get('print_name'), live.get('print_file'))
+        # Only when the printer names its print: an agent from before
+        # print_file, or a printer that reports no name, isn't "outside".
+        live['outside'] = bool(live['busy'] and live['job_id'] is None
+                               and (live.get('print_name') or live.get('print_file')))
         live['label'] = (self.STATE_LABELS.get(state, state.title() or 'Unknown')
                          if live.get('connected') else 'Offline')
         minutes = live.get('remaining_minutes')
@@ -192,6 +202,28 @@ class Printer(models.Model):
             ('Paused', state == 'PAUSE'),
         ) if show]
         return live
+
+    @staticmethod
+    def busy_with_other(live, job):
+        """Whether status `live` shows the printer busy with something other
+        than `job`: a print from outside JohnCad, or another job."""
+        return bool(live and live['busy'] and (
+            live['outside'] or live['job_id'] not in (None, job.pk)))
+
+    @property
+    def release_hold(self):
+        """Why a staged job can't be started on this printer now ('' if it
+        can): the print agent only starts one on a printer it knows is
+        connected and not printing, so a print started on the printer's screen
+        is never interrupted or queued behind."""
+        live = self.live
+        if live is None:
+            return 'No live status from the print agent yet'
+        if not live['connected']:
+            return f'{self.name} is offline'
+        if live['busy']:
+            return f'{self.name} is printing'
+        return ''
 
     @property
     def snapshot_pending(self):
@@ -318,6 +350,11 @@ class Job(models.Model):
     release_error = models.TextField(blank=True)
     # Set when staff click "plate cleared, release next" and Bambuddy starts it.
     released_at = models.DateTimeField(null=True, blank=True)
+    # The job was printed without its staged Bambuddy queue item (started on
+    # the printer's screen, or failed there first): the item's id moves here
+    # until the print agent has cancelled it, so it can't print the job again.
+    # db_default: the previous release can still create jobs.
+    cancel_queue_id = models.CharField(max_length=64, blank=True, editable=False, db_default='')
     # The slicer's estimate, read from the sliced file (threemf.read_estimate).
     print_seconds = models.PositiveIntegerField(null=True, blank=True, editable=False)
     filament_grams = models.FloatField(null=True, blank=True, editable=False)
@@ -359,6 +396,49 @@ class Job(models.Model):
 
     def __str__(self):
         return f'Job #{self.id} ({self.attachment.name}, {self.user.username})'
+
+
+class PrintRun(models.Model):
+    """One print a printer ran, from Bambuddy's print archive (sent by the
+    print agent): JohnCad jobs and prints started any other way, e.g. on the
+    printer's screen. It tells the site about prints it would otherwise miss
+    (jobs/printer_activity.py), and is the printer's recent history on
+    /printers/."""
+    class Status(models.TextChoices):
+        PRINTING = 'printing', 'Printing'
+        COMPLETED = 'completed', 'Finished'
+        FAILED = 'failed', 'Failed'
+        ABORTED = 'aborted', 'Stopped'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    printer = models.ForeignKey(Printer, on_delete=models.CASCADE, related_name='runs')
+    bambuddy_archive_id = models.PositiveIntegerField()
+    name = models.CharField(max_length=200, blank=True)
+    status = models.CharField(max_length=20, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    # The JohnCad job it printed, if it was one (johncad-job-<id>).
+    job = models.ForeignKey(
+        Job, on_delete=models.SET_NULL, null=True, blank=True, related_name='runs',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    # Rows older than this are deleted as new ones arrive.
+    KEEP_FOR = timedelta(days=90)
+
+    class Meta:
+        ordering = ['-started_at', '-bambuddy_archive_id']
+        constraints = [
+            models.UniqueConstraint(fields=['printer', 'bambuddy_archive_id'],
+                                    name='unique_printer_archive'),
+        ]
+
+    def __str__(self):
+        return f'{self.name or "Print"} on {self.printer} ({self.status})'
+
+    @property
+    def status_label(self):
+        return self.Status(self.status).label if self.status in self.Status.values else (
+            self.status.title() or 'Unknown')
 
 
 class PrinterAgent(models.Model):

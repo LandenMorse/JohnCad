@@ -1,4 +1,5 @@
 import os
+from datetime import timedelta
 from urllib.parse import urlencode
 
 from django.conf import settings
@@ -18,9 +19,12 @@ from .bambuddy import BambuddyError, BambuddyNotConfigured
 from . import printer_tickets
 from .dispatch import next_staged_jobs, plate_cleared, retry_dispatch
 from .forms import AddPrinterTicketForm, JobApprovalForm, PrinterForm, SlicerTemplateForm
-from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, SlicerTemplate
+from .models import (
+    AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, PrintRun, SlicerTemplate,
+)
 from .services import (
-    approve_job, delete_job, delete_template, estimate_queue, jobs_visible_to, reject_job,
+    approve_job, delete_job, delete_template, estimate_queue, jobs_visible_to, outside_prints,
+    reject_job,
 )
 from .threemf import read_plate_picture
 
@@ -54,8 +58,10 @@ def queue(request):
     agents = []
     if request.user.is_staff and settings.BAMBUDDY_VIA_AGENT:
         agents = list(PrinterAgent.objects.filter(is_active=True))
+    outside = outside_prints(Printer.objects.filter(is_active=True))
     return render(request, 'jobs/queue.html', {
-        'jobs': estimate_queue(jobs),
+        'jobs': estimate_queue(jobs, outside),
+        'outside': outside,
         'next_staged': next_staged_jobs() if request.user.is_staff else [],
         'via_agent': settings.BAMBUDDY_VIA_AGENT,
         'agents': agents,
@@ -75,6 +81,15 @@ def queue_release_next(request):
         printer = Printer.objects.filter(pk=chosen).first() if chosen.isdigit() else None
         if printer is None:
             messages.error(request, 'That printer no longer exists.')
+            return redirect(back)
+        live = printer.live
+        if live and live['busy']:
+            what = f': {live["print_name"] or live["print_file"]}' if live['outside'] else ''
+            messages.error(
+                request,
+                f'{printer.name} is printing{what}. '
+                'Press Plate cleared once it has finished and the plate is clear.',
+            )
             return redirect(back)
     try:
         job = plate_cleared(printer)
@@ -261,6 +276,9 @@ def printer_snapshot_request(request, pk):
 
 
 TICKET_HISTORY = 25
+# Each printer card lists its last few prints (PrintRun), JohnCad or not.
+RECENT_RUNS = 3
+RECENT_RUNS_FOR = timedelta(days=7)
 
 
 @staff_required
@@ -301,17 +319,31 @@ def printers(request):
         taken_at__gte=timezone.now() - PrinterSnapshot.SHOW_FOR,
     ).values_list('printer_id', 'taken_at'))
     staged = {job.printer_id: job for job in next_staged_jobs()}
+    recent = {}
+    for run in PrintRun.objects.filter(
+        started_at__gte=timezone.now() - RECENT_RUNS_FOR,
+    ).select_related('job__attachment', 'job__user'):
+        recent.setdefault(run.printer_id, [])
+        if len(recent[run.printer_id]) < RECENT_RUNS:
+            recent[run.printer_id].append(run)
+    # Name and student only for jobs this teacher may see, like the rest of the page.
+    shown_runs = [run for runs in recent.values() for run in runs if run.job_id]
+    visible = set(jobs_visible_to(request.user).filter(
+        pk__in=[run.job_id for run in shown_runs]).values_list('pk', flat=True))
+    for run in shown_runs:
+        run.visible_job = run.job if run.job_id in visible else None
     for printer in printer_list:
-        printer.live_now = printer.live
-        printer.current_job = printing.get(printer.pk)
+        job = printing.get(printer.pk)
+        printer.current_job = job if job and not Printer.busy_with_other(printer.live, job) else None
         printer.snapshot_at = snapshots.get(printer.pk)
         printer.next_staged = staged.get(printer.pk)
+        printer.recent_runs = recent.get(printer.pk, [])
     return render(request, 'jobs/printers.html', {
         'form': form,
         'tickets': tickets,
         'printers': printer_list,
         'alerts': [(printer, problem) for printer in printer_list if printer.is_active
-                   and printer.live_now for problem in printer.live_now['problems']],
+                   and printer.live for problem in printer.live['problems']],
         'templates': SlicerTemplate.objects.select_related('uploaded_by').prefetch_related('printers'),
         'via_agent': settings.BAMBUDDY_VIA_AGENT,
         'agents': list(PrinterAgent.objects.filter(is_active=True)),

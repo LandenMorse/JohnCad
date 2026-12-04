@@ -7,7 +7,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import Job
+from .models import Job, Printer
 from .slicing import SlicerNotConfigured, SlicingFailed, slice_to_3mf
 
 logger = logging.getLogger(__name__)
@@ -21,17 +21,28 @@ def jobs_visible_to(user):
     return Job.objects.filter(Q(classroom__teachers=user) | Q(user=user)).distinct()
 
 
-def estimate_queue(jobs):
+def outside_prints(printers):
+    """The printers among `printers` busy with a print that isn't a JohnCad
+    job (started on the printer's screen, or in Bambuddy)."""
+    return [printer for printer in printers if printer.live and printer.live['outside']]
+
+
+def estimate_queue(jobs, outside=()):
     """Queued and printing jobs, printing first, each given `minutes_left`
     (until it is done, if every plate is cleared as soon as the print before
     it ends; None if unknown) and `done_at`. A printing job also gets `live`,
-    its printer's status. Each printer's jobs are taken in the order given."""
-    now, ahead = timezone.now(), {}
+    its printer's status, if the printer is printing that job. Each printer's
+    jobs are taken in the order given, behind any print from `outside_prints`
+    on it."""
+    now = timezone.now()
+    ahead = {printer.pk: printer.live['remaining_minutes'] for printer in outside}
     jobs = sorted(jobs, key=lambda job: job.status != Job.Status.WORKING)
     for job in jobs:
         own = math.ceil(job.print_seconds / 60) if job.print_seconds else None
         if job.status == Job.Status.WORKING:
             job.live = job.printer.live if job.printer_id else None
+            if Printer.busy_with_other(job.live, job):
+                job.live = None
             left = job.live['remaining_minutes'] if job.live and job.live['busy'] else None
             if left is None and own is not None and job.working_at:
                 left = max(own - int((now - job.working_at).total_seconds() // 60), 0)

@@ -286,14 +286,19 @@ def agent_dispatch_jobs(agent):
 
 
 def agent_release_jobs(agent):
-    """Staged jobs staff asked `agent` to start."""
-    return (
+    """Staged jobs staff asked `agent` to start, on printers that can start
+    one now (Printer.release_hold): a printer busy with a print started on
+    its screen, offline, or with no recent status keeps its request waiting.
+    Jobs with no printer (from before printers) aren't held."""
+    jobs = (
         agent.jobs_in_scope()
         .filter(status=Job.Status.QUEUED, released_at__isnull=True,
                 release_requested_at__isnull=False)
         .exclude(bambuddy_queue_id='')
+        .select_related('printer')
         .order_by('release_requested_at', 'id')
     )
+    return [job for job in jobs if job.printer is None or not job.printer.release_hold]
 
 
 def agent_track_jobs(agent):

@@ -23,16 +23,20 @@
 <div class="card">
     {% for staged in next_staged %}
     <p>{% if staged.printer %}<strong>{{ staged.printer.name }}</strong> &mdash; {% endif %}Next up: <strong>{{ staged.attachment.name }}</strong> ({{ staged.user.username }}).
-        {% if staged.release_requested_at %}Release requested, waiting for the print agent to start it.{% else %}Clear the build plate, then release it.{% endif %}</p>
+        {% with live=staged.printer.live hold=staged.printer.release_hold %}
+        {% if staged.release_requested_at %}Release requested, waiting for the print agent to start it{% if via_agent and hold %} ({{ hold }}){% endif %}.
+        {% elif live.busy %}{{ staged.printer.name }} is printing{% if live.outside %} {{ live.print_name|default:live.print_file }} (not from JohnCad){% endif %}: clear the plate once it has finished, then release this one.
+        {% else %}Clear the build plate, then release it.{% endif %}</p>
     {% if staged.release_error %}<div class="error-detail">Last release failed: {{ staged.release_error }}</div>{% endif %}
-    {% for problem in staged.printer.live.problems %}<div class="error-detail">{{ staged.printer.name }}: {{ problem }}</div>{% endfor %}
-    {% if not staged.release_requested_at %}
+    {% for problem in live.problems %}<div class="error-detail">{{ staged.printer.name }}: {{ problem }}</div>{% endfor %}
+    {% if not staged.release_requested_at and not live.busy %}
     <form method="post" action="{% url 'queue-release-next' %}">
         {% csrf_token %}
         {% if staged.printer %}<input type="hidden" name="printer" value="{{ staged.printer.pk }}">{% endif %}
         <button type="submit" class="btn-success">Plate cleared{% if staged.printer %} on {{ staged.printer.name }}{% endif %}, release next</button>
     </form>
     {% endif %}
+    {% endwith %}
     {% empty %}
     <p class="subtitle">No job is waiting for the plate to be cleared.</p>
     {% endfor %}
@@ -47,6 +51,18 @@
             <tr><th>Attachment</th><th>Student</th><th>Printer</th><th>Status</th><th>Time left</th></tr>
         </thead>
         <tbody>
+            {% for printer in outside %}{% with live=printer.live %}
+            <tr>
+                <td>{{ live.print_name|default:live.print_file }}</td>
+                <td><span class="cell-sub">—</span></td>
+                <td>{{ printer.name }}</td>
+                <td><span class="status-badge status-approved">Printing</span><div class="cell-sub">Not from JohnCad</div></td>
+                <td>
+                    {% if live.progress is not None %}<div class="progress-bar" style="--progress: {{ live.progress }}%" title="{{ live.progress }}% printed"><span></span></div>{% endif %}
+                    {% if live.remaining_minutes is not None %}{{ live.remaining_minutes|duration }}<div class="cell-sub">done {{ live.finishes_at|clock }}</div>{% else %}<span class="cell-sub">—</span>{% endif %}
+                </td>
+            </tr>
+            {% endwith %}{% endfor %}
             {% for job in jobs %}
             <tr>
                 <td>{{ job.attachment.name }}</td>
@@ -61,7 +77,7 @@
                 </td>
             </tr>
             {% empty %}
-            <tr class="empty-row"><td colspan="5">Nothing in the queue right now.</td></tr>
+            {% if not outside %}<tr class="empty-row"><td colspan="5">Nothing in the queue right now.</td></tr>{% endif %}
             {% endfor %}
         </tbody>
     </table>

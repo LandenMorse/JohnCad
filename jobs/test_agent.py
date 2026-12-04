@@ -19,8 +19,8 @@ from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .bambuddy_client import BambuddyError, summarize_printer_status
-from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot
+from .bambuddy_client import BambuddyError, summarize_archive, summarize_printer_status
+from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, PrintRun
 from .tests import ReviewTestBase
 
 if sys.platform == 'win32':
@@ -73,6 +73,14 @@ class AgentTestBase(ReviewTestBase):
         kwargs.setdefault('dispatched_at', timezone.now())
         kwargs.setdefault('agent', self.agent)
         return self.sliced(**kwargs)
+
+    def idle(self, printer):
+        """The agent last reported `printer` connected and not printing, so a
+        staged job may be released on it."""
+        Printer.objects.filter(pk=printer.pk).update(
+            live_status=summarize_printer_status({'connected': True, 'state': 'IDLE'}),
+            status_at=timezone.now(),
+        )
 
     def api(self, method, path, body=None, key=None, **headers):
         key = self.key if key is None else key
@@ -142,6 +150,7 @@ class AgentPollTests(AgentTestBase):
         printing = self.dispatched(status=Job.Status.WORKING, bambuddy_queue_id='72')
         self.sliced(dispatch_error='down')          # needs a teacher Retry first
         self.make_job(status=Job.Status.APPROVED)   # not sliced yet
+        self.idle(self.x1c)
         data = self.api('get', 'poll/').json()
         self.assertEqual([j['id'] for j in data['dispatch']], [waiting.id])
         self.assertEqual(data['dispatch'][0]['printer_id'], 4)
@@ -151,6 +160,25 @@ class AgentPollTests(AgentTestBase):
         )
         self.assertEqual(data['poll_interval'], 15)
         self.assertIs(data['staged'], True)
+        self.assertIs(data['print_runs'], True)
+        self.assertEqual(data['cancel'], [])
+
+    def test_release_waits_until_the_printer_can_take_it(self):
+        staged = self.dispatched(release_requested_at=timezone.now(), bambuddy_queue_id='71')
+        self.assertEqual(self.api('get', 'poll/').json()['release'], [])      # no status yet
+        Printer.objects.filter(pk=self.x1c.pk).update(
+            live_status=summarize_printer_status(
+                {'connected': True, 'state': 'RUNNING', 'subtask_name': 'Benchy'}),
+            status_at=timezone.now(),
+        )
+        self.assertEqual(self.api('get', 'poll/').json()['release'], [])      # printing
+        self.idle(self.x1c)
+        self.assertEqual([j['id'] for j in self.api('get', 'poll/').json()['release']], [staged.id])
+        unassigned = self.dispatched(printer=None, release_requested_at=timezone.now(),
+                                     bambuddy_queue_id='72')
+        Printer.objects.filter(pk=self.x1c.pk).update(live_status=None)
+        self.assertEqual([j['id'] for j in self.api('get', 'poll/').json()['release']],
+                         [unassigned.id])                   # no printer: nothing to check
 
     def test_agent_only_sees_its_printers(self):
         mine = self.sliced(printer=self.x1c)
@@ -414,6 +442,8 @@ class FakeBambuddy:
         self.can_manage_printers = True     # has BAMBUDDY_ADMIN_USERNAME/PASSWORD
         self.live = {}              # printer id -> raw PrinterStatus
         self.snapshots = 0
+        self.archives = []          # raw print archives, newest first
+        self.cancelled = []
 
     def _maybe_fail(self, what):
         if what in self.fail:
@@ -435,6 +465,19 @@ class FakeBambuddy:
     def start_item(self, queue_id):
         self._maybe_fail('start')
         self.started.append(queue_id)
+
+    def cancel_item(self, queue_id):
+        self._maybe_fail('cancel')
+        self.cancelled.append(queue_id)
+        item = self.queue.get(queue_id)
+        if not item or item['status'] != 'pending':
+            return False
+        item['status'] = 'cancelled'
+        return True
+
+    def recent_archives(self, limit=50):
+        self._maybe_fail('archives')
+        return [run for run in map(summarize_archive, self.archives[:limit]) if run]
 
     def queue_item(self, queue_id):
         item = self.queue.get(queue_id)
@@ -474,7 +517,9 @@ class FakeBambuddy:
         self.deleted.append(printer_id)
 
 
-class AgentProgramTests(AgentTestBase):
+class AgentProgramBase(AgentTestBase):
+    """The agent program, talking to the site through the test client and to
+    a FakeBambuddy."""
     def setUp(self):
         super().setUp()
         self.state_dir = Path(tempfile.mkdtemp())
@@ -500,8 +545,11 @@ class AgentProgramTests(AgentTestBase):
             state=johncad_agent.State(self.state_dir),
         )
 
+
+class AgentProgramTests(AgentProgramBase):
     def test_full_cycle(self):
         job = self.sliced()
+        self.bambuddy.live[4] = {'connected': True, 'state': 'IDLE'}
         self.assertEqual(self.prog.run_once(), 15)
         filename, data = self.bambuddy.uploads['100']
         self.assertEqual((filename, data), (f'johncad-job-{job.id}.gcode.3mf', PAYLOAD))
@@ -693,6 +741,7 @@ class AgentProgramTests(AgentTestBase):
     def test_release_failure_is_reported(self):
         job = self.dispatched(bambuddy_queue_id='500', release_requested_at=timezone.now())
         self.bambuddy.queue['500'] = {'status': 'pending'}
+        self.idle(self.x1c)
         self.bambuddy.fail['start'] = 'Bambuddy POST /queue/500/start returned 409: spool short'
         self.prog.run_once()
         job.refresh_from_db()
@@ -887,3 +936,82 @@ class AgentProgramTests(AgentTestBase):
         printer_tickets.cancel(ticket)
         self.prog.add_printer(work['printer_tickets'][0])
         self.assertEqual(self.bambuddy.printers, {})
+
+
+class AgentPrinterActivityTests(AgentProgramBase):
+    """Prints a teacher starts on a printer's screen, seen through the
+    printer's status and Bambuddy's print archive."""
+
+    def test_job_reprinted_on_the_screen_cancels_its_staged_item(self):
+        job = self.dispatched(bambuddy_queue_id='500')
+        self.bambuddy.queue['500'] = {'status': 'pending'}
+        self.bambuddy.live[4] = {'connected': True, 'state': 'RUNNING',
+                                 'subtask_name': f'johncad-job-{job.id}'}
+        self.prog.run_once()        # status report: it is printing
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.bambuddy_queue_id, job.cancel_queue_id),
+                         (Job.Status.WORKING, '', '500'))
+        self.prog.run_once()        # cancelled, and reported in the same round
+        self.assertEqual(self.bambuddy.queue['500']['status'], 'cancelled')
+        job.refresh_from_db()
+        self.assertEqual(job.cancel_queue_id, '')
+        self.prog.run_once()
+        self.assertEqual(self.bambuddy.cancelled, ['500'])     # not asked again
+        self.assertEqual(job.status, Job.Status.WORKING)   # not failed by the cancel
+
+        self.bambuddy.live[4]['state'] = 'FINISH'
+        self.prog.run_once()
+        job.refresh_from_db()
+        self.assertEqual(job.status, Job.Status.FINISHED)
+
+    def test_archives_reach_the_site_once(self):
+        job = self.dispatched(bambuddy_queue_id='500',
+                              dispatched_at=timezone.now() - timedelta(hours=1))
+        self.bambuddy.queue['500'] = {'status': 'pending'}
+        started = (timezone.now() - timedelta(minutes=30)).replace(tzinfo=None).isoformat()
+        self.bambuddy.archives = [
+            {'id': 12, 'printer_id': 4, 'print_name': f'johncad-job-{job.id}',
+             'status': 'completed', 'started_at': started},
+            {'id': 11, 'printer_id': 4, 'print_name': 'Benchy', 'status': 'completed'},
+            {'id': 10, 'printer_id': 77, 'print_name': 'elsewhere', 'status': 'completed'},
+        ]
+        self.prog.run_once()
+        self.assertEqual(sorted(PrintRun.objects.values_list('bambuddy_archive_id', flat=True)),
+                         [11, 12])
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.cancel_queue_id), (Job.Status.FINISHED, '500'))
+        def posts(path):
+            return sum(1 for call in self.session.calls if call[1] == API + path)
+
+        self.assertEqual(posts('printers/runs/'), 1)
+        self.prog.run_once()
+        self.assertEqual(posts('printers/runs/'), 1)        # nothing new: nothing sent
+
+        # A print that ends is sent again with its new status.
+        self.bambuddy.archives.insert(0, {'id': 13, 'printer_id': 4, 'print_name': 'Clip',
+                                          'status': 'printing'})
+        self.prog.run_once()
+        self.bambuddy.archives[0]['status'] = 'failed'
+        self.prog.run_once()
+        self.assertEqual(posts('printers/runs/'), 3)
+        self.assertEqual(PrintRun.objects.get(bambuddy_archive_id=13).status, 'failed')
+
+        # Bambuddy's archive failing skips only the archive.
+        self.bambuddy.fail['archives'] = 'Bambuddy GET /archives/ returned 500'
+        before = posts('printers/status/')
+        self.prog.run_once()
+        self.assertEqual(posts('printers/status/'), before + 1)
+        self.assertEqual(posts('printers/runs/'), 3)
+
+    def test_a_refused_cancel_is_retried(self):
+        job = self.dispatched(bambuddy_queue_id='', status=Job.Status.WORKING,
+                              cancel_queue_id='500')
+        self.bambuddy.queue['500'] = {'status': 'pending'}
+        self.bambuddy.fail['cancel'] = 'Queue item 500 is still pending: ... returned 404'
+        self.prog.run_once()
+        job.refresh_from_db()
+        self.assertEqual(job.cancel_queue_id, '500')        # nothing reported
+        del self.bambuddy.fail['cancel']
+        self.prog.run_once()
+        job.refresh_from_db()
+        self.assertEqual(job.cancel_queue_id, '')
