@@ -62,9 +62,16 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   `Job.printer` (`PROTECT`) and `Job.template` (`SET_NULL`) and refuses a
   template the printer does not offer. Called without a template (the admin
   bulk action) it keeps the job's template for that printer, else the
-  printer's default. Two checkboxes beside the dropdown, **Supports** and
-  **Auto-orient**, set `Job.supports` / `Job.auto_orient` (kept on a Retry
-  only if ticked again). **There is no fallback**: no printer or no template
+  printer's default. Checkboxes beside the dropdown, **Supports**, **Brim**
+  and **Auto-orient**, set `Job.supports` / `brim` / `auto_orient`
+  (`Job.PRINT_CHOICES`; kept on a Retry only if ticked again). A **model
+  check** pre-ticks them: the slice worker, when it has nothing to slice,
+  runs `services.check_next_model()` on pending jobs (`jobs/model_check.py`,
+  no Django: bed contact, height, overhangs facing down within 30 degrees of
+  flat) and stores `Job.model_check` (`suggest`, `notes`, or `error`), shown
+  on the job card; it only ticks, never unticks, and only while pending.
+  Thresholds are rules of thumb, not yet tuned on real student models. Sliced
+  jobs show their plate picture (`job-picture`) on `/review/`. **There is no fallback**: no printer or no template
   means the job can't be approved, and a job that reaches the slicer without
   a template fails with a clear `slicing_error`. The printer also decides the
   Bambuddy printer the job is enqueued on and which "Plate cleared, release
@@ -157,9 +164,10 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   `model_settings.config` part and plate instance). Orca's CLI throws -6 "The
   supplied file couldn't be read because it's empty" for a 3mf with no
   objects, so the (stripped, empty-plate) template can't be passed with the
-  stl as a second file. With `Job.supports`, `build_job_project(...,
-  overrides=threemf.SUPPORT_SETTINGS)` sets `enable_support` and
-  `support_type: tree(auto)` in its project settings; with
+  stl as a second file. `slicing.project_overrides(job)` passes
+  `build_job_project(..., overrides=)` the settings the choices replace:
+  `threemf.SUPPORT_SETTINGS` (`enable_support`, `support_type: tree(auto)`)
+  and `BRIM_SETTINGS` (`brim_type: outer_only`, `brim_width: 5`); with
   `Job.auto_orient` the first run already has `--orient 1` (and is not
   retried). Neither has been run on the site Pi yet. `read_stl` reads binary and ASCII stl, merging equal
   corners. The template supplies all settings (no
@@ -208,7 +216,10 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   changes in `jobs/dispatch.py` `agent_*`): claims sliced jobs (`Job.agent`,
   claim kept alive by each file request, lapses after `AGENT_CLAIM_TIMEOUT`),
   downloads with HTTP Range chunks + SHA-256, uploads/enqueues in Bambuddy,
-  reports `dispatched`/`dispatch-failed`. Reports are saved to disk until
+  reports `dispatched`/`dispatch-failed`. Each enqueue sends
+  `bed_levelling`/`layer_inspect` true (`BambuddyClient.print_options`,
+  `AGENT_BED_LEVELLING`/`AGENT_FIRST_LAYER_INSPECTION`, default on; that
+  Bambuddy passes them to the printer is unchecked). Reports are saved to disk until
   delivered, so a job is never sent twice, and a lock allows one agent per
   state dir. "Release next" only sets `Job.release_requested_at`; the agent
   starts it and reports `released` or `release-failed` (`Job.release_error`,

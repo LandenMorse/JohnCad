@@ -299,6 +299,12 @@ SUPPORT_SETTINGS = {
     'enable_support': '1',
     'support_type': 'tree(auto)',
 }
+# ... and a brim (Job.brim): a 5 mm skirt of extra first layer around the
+# outside that keeps tall or small-based models from being knocked loose.
+BRIM_SETTINGS = {
+    'brim_type': 'outer_only',
+    'brim_width': '5',
+}
 
 
 def build_job_project(template_file, stl_data, name, out, overrides=None):

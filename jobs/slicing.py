@@ -7,7 +7,7 @@ from django.conf import settings
 from django.core.files import File
 
 from .models import Job
-from .threemf import SUPPORT_SETTINGS, BadModel, build_job_project, read_estimate
+from .threemf import BRIM_SETTINGS, SUPPORT_SETTINGS, BadModel, build_job_project, read_estimate
 
 
 class SlicerNotConfigured(NotImplementedError):
@@ -94,6 +94,16 @@ def _has_empty_first_layer(result):
     return EMPTY_FIRST_LAYER in output
 
 
+def project_overrides(job):
+    """The template settings the teacher's choices for `job` replace."""
+    overrides = {}
+    if job.supports:
+        overrides.update(SUPPORT_SETTINGS)
+    if job.brim:
+        overrides.update(BRIM_SETTINGS)
+    return overrides
+
+
 def template_path_for(job):
     """Path of the template .3mf to slice `job` into: the SlicerTemplate the
     teacher chose when approving it."""
@@ -126,8 +136,9 @@ def slice_to_3mf(job):
     `<ORCA_SLICER_CMD> --allow-newer-file --arrange 1 --slice 0 --export-3mf
     <output> <job.3mf>`.
 
-    The teacher's choices when approving apply: `job.supports` turns on tree
-    supports in job.3mf (`threemf.SUPPORT_SETTINGS`), `job.auto_orient` adds
+    The teacher's choices when approving apply: `job.supports` and
+    `job.brim` turn on tree supports and a brim in job.3mf
+    (`threemf.SUPPORT_SETTINGS`, `BRIM_SETTINGS`), `job.auto_orient` adds
     `--orient 1`, which turns the model onto its best side (and back onto the
     bed). Without auto-orient the model is sliced the way the student
     exported it, and only if OrcaSlicer then finds an empty first layer is it
@@ -157,7 +168,7 @@ def slice_to_3mf(job):
             with open(template, 'rb') as template_file:
                 build_job_project(
                     template_file, Path(stl_path).read_bytes(), job.attachment.name, project,
-                    overrides=SUPPORT_SETTINGS if job.supports else None)
+                    overrides=project_overrides(job))
         except BadModel as exc:
             raise SlicingFailed(str(exc)) from exc
 

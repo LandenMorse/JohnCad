@@ -447,6 +447,9 @@ button.btn-ghost:hover, a.btn-ghost:hover { border-color: var(--accent); color: 
 
 .error-detail { color: var(--danger); font-size: 0.95rem; font-weight: 400; margin-top: 0.3rem; max-width: 28rem; word-break: break-word; }
 .error-detail::before { content: "> "; }
+/* /review/: the slicer's picture of the plate, and what the model check found. */
+.plate-preview { display: block; width: 100%; max-width: 16rem; aspect-ratio: 1; object-fit: contain; margin-top: 0.5rem; border: 1px solid var(--border); background: var(--surface-raised); }
+.model-check { margin: 0.4rem 0 0; padding-left: 1.1rem; font-size: 0.9rem; color: var(--accent); }
 
 .auth-footer { text-align: center; margin-top: 1rem; color: var(--muted); font-size: 1.05rem; text-transform: uppercase; letter-spacing: 0.02em; }
 .auth-footer a { color: var(--accent-strong); text-decoration: none; }

@@ -33,6 +33,11 @@ Configuration is read from the environment (see johncad-agent.env.example):
                        seconds between camera snapshots of a printing printer
                        for the site's Printers page, default 60; 0 = none
                        (pictures staff ask for are still taken)
+  AGENT_BED_LEVELLING  1 (default) = level the bed before every print; 0 =
+                       let the printer decide
+  AGENT_FIRST_LAYER_INSPECTION
+                       1 (default) = check the first layer with the lidar on
+                       printers that have one (X1 series); 0 = off
   AGENT_LOG_LEVEL      default INFO
 """
 import argparse
@@ -78,6 +83,10 @@ class DownloadError(Exception):
     """A download didn't finish; it resumes on the next round."""
 
 
+def _flag(value):
+    return value.strip().lower() not in ('', '0', 'false', 'no', 'off')
+
+
 class Config:
     def __init__(self, env=None):
         env = os.environ if env is None else env
@@ -95,6 +104,10 @@ class Config:
         self.bambuddy_timeout = int(env.get('BAMBUDDY_TIMEOUT', '60'))
         self.printer_connect_timeout = int(env.get('AGENT_PRINTER_CONNECT_TIMEOUT', '60'))
         self.snapshot_interval = float(env.get('AGENT_SNAPSHOT_INTERVAL', '60') or 0)
+        self.print_options = BambuddyClient.print_options(
+            bed_levelling=_flag(env.get('AGENT_BED_LEVELLING', '1')),
+            first_layer_inspection=_flag(env.get('AGENT_FIRST_LAYER_INSPECTION', '1')),
+        )
         self.log_level = env.get('AGENT_LOG_LEVEL', 'INFO').upper()
 
     def problems(self):
@@ -328,7 +341,8 @@ class Agent:
                 return
             log.info('Job #%s uploaded to Bambuddy (file %s).', job_id, file_id)
         try:
-            queue_id = self.bambuddy.enqueue(file_id, printer_id, staged)
+            queue_id = self.bambuddy.enqueue(
+                file_id, printer_id, staged, print_options=self.config.print_options)
         except BambuddyError as exc:
             # A fresh upload is kept for the retry; a reused file id that
             # failed is forgotten so the retry uploads the file again.

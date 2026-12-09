@@ -151,7 +151,16 @@ live Bambuddy through the agent:
 - Enqueue: `POST /queue/` with `{"library_file_id", "printer_id",
   "manual_start"}` (the body also takes `archive_id` instead of
   `library_file_id`, `target_model`, `scheduled_time`, `plate_id`,
-  `ams_mapping`, ...). Response is the queue item with `id`.
+  `ams_mapping`, ...). Response is the queue item with `id`. The agent also
+  sends `"bed_levelling": true` and `"layer_inspect": true` (turn off with
+  `AGENT_BED_LEVELLING=0` / `AGENT_FIRST_LAYER_INSPECTION=0`): on Bambuddy's
+  `main` `bed_levelling` is `"off"|"on"|"auto"` (default `"auto"`) and takes a
+  bool as `on`/`off`; `layer_inspect` is a bool (default false). Read from
+  the queue schema only: that Bambuddy passes them on to the printer when the
+  item starts is not yet checked. Spaghetti / first-layer detection on the
+  printer itself is `POST /printers/{id}/print-options` (`module_name`,
+  `enabled`, `print_halt`, `sensitivity`), which needs the "Control printers"
+  permission the agent's key doesn't have; JohnCad doesn't use it.
 - Release: `POST /queue/{id}/start` clears `manual_start` on one item. 400 if
   it's no longer pending, 409 if Bambuddy thinks the spool is short (retry
   with `?skip_filament_check=true`; JohnCad just shows the error).
