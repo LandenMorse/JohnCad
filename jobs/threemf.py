@@ -292,14 +292,29 @@ def _number(value):
     return format(value, '.9g')
 
 
-def build_job_project(template_file, stl_data, name, out):
+# Project settings that turn on supports for a job (Job.supports). Tree
+# supports come off cleaner and use less filament than normal ones; "(auto)"
+# puts them under every overhang steeper than the threshold.
+SUPPORT_SETTINGS = {
+    'enable_support': '1',
+    'support_type': 'tree(auto)',
+}
+
+
+def build_job_project(template_file, stl_data, name, out, overrides=None):
     """Write to `out` (a path or a binary file) the project OrcaSlicer slices
     for a job: the template's settings, as `strip_models` keeps them, with
     the .stl `stl_data` on the plate as one object called `name`, in the
     middle of the bed. It is laid out the way OrcaSlicer saves a project with
-    one .stl in it. Raises BadModel if the .stl can't be read."""
+    one .stl in it. `overrides` (setting name -> value, e.g.
+    SUPPORT_SETTINGS) replace the template's project settings. Raises
+    BadModel if the .stl can't be read."""
     vertices, triangles = read_stl(stl_data)
     metadata, members, settings = _read_template(template_file)
+    if overrides:
+        settings = {**settings, **overrides}
+        data = json.dumps(settings, indent=4).encode()
+        members = [(n, d) for n, d in members if n != SETTINGS_MEMBER] + [(SETTINGS_MEMBER, data)]
 
     lows = [min(v[axis] for v in vertices) for axis in range(3)]
     highs = [max(v[axis] for v in vertices) for axis in range(3)]

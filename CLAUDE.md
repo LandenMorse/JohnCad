@@ -62,7 +62,9 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   `Job.printer` (`PROTECT`) and `Job.template` (`SET_NULL`) and refuses a
   template the printer does not offer. Called without a template (the admin
   bulk action) it keeps the job's template for that printer, else the
-  printer's default. **There is no fallback**: no printer or no template
+  printer's default. Two checkboxes beside the dropdown, **Supports** and
+  **Auto-orient**, set `Job.supports` / `Job.auto_orient` (kept on a Retry
+  only if ticked again). **There is no fallback**: no printer or no template
   means the job can't be approved, and a job that reaches the slicer without
   a template fails with a clear `slicing_error`. The printer also decides the
   Bambuddy printer the job is enqueued on and which "Plate cleared, release
@@ -155,7 +157,11 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   `model_settings.config` part and plate instance). Orca's CLI throws -6 "The
   supplied file couldn't be read because it's empty" for a 3mf with no
   objects, so the (stripped, empty-plate) template can't be passed with the
-  stl as a second file. `read_stl` reads binary and ASCII stl, merging equal
+  stl as a second file. With `Job.supports`, `build_job_project(...,
+  overrides=threemf.SUPPORT_SETTINGS)` sets `enable_support` and
+  `support_type: tree(auto)` in its project settings; with
+  `Job.auto_orient` the first run already has `--orient 1` (and is not
+  retried). Neither has been run on the site Pi yet. `read_stl` reads binary and ASCII stl, merging equal
   corners. The template supplies all settings (no
   `--load-settings`/`--load-filaments`).
   `--allow-newer-file` (OrcaSlicer 2.1+) skips Orca's version check, which

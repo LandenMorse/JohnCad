@@ -7,7 +7,7 @@ from django.conf import settings
 from django.core.files import File
 
 from .models import Job
-from .threemf import BadModel, build_job_project, read_estimate
+from .threemf import SUPPORT_SETTINGS, BadModel, build_job_project, read_estimate
 
 
 class SlicerNotConfigured(NotImplementedError):
@@ -126,9 +126,12 @@ def slice_to_3mf(job):
     `<ORCA_SLICER_CMD> --allow-newer-file --arrange 1 --slice 0 --export-3mf
     <output> <job.3mf>`.
 
-    The model is sliced the way the student exported it. Only if OrcaSlicer
-    then finds an empty first layer is it sliced again with `--orient 1`,
-    which turns the model onto its flattest side (and back onto the bed).
+    The teacher's choices when approving apply: `job.supports` turns on tree
+    supports in job.3mf (`threemf.SUPPORT_SETTINGS`), `job.auto_orient` adds
+    `--orient 1`, which turns the model onto its best side (and back onto the
+    bed). Without auto-orient the model is sliced the way the student
+    exported it, and only if OrcaSlicer then finds an empty first layer is it
+    sliced again with `--orient 1`.
 
     On success, advances job.status to Job.Status.QUEUED and saves -- the
     slice and dispatch workers rely on that contract.
@@ -153,7 +156,8 @@ def slice_to_3mf(job):
         try:
             with open(template, 'rb') as template_file:
                 build_job_project(
-                    template_file, Path(stl_path).read_bytes(), job.attachment.name, project)
+                    template_file, Path(stl_path).read_bytes(), job.attachment.name, project,
+                    overrides=SUPPORT_SETTINGS if job.supports else None)
         except BadModel as exc:
             raise SlicingFailed(str(exc)) from exc
 
@@ -171,12 +175,14 @@ def slice_to_3mf(job):
         if settings.ORCA_SLICER_DATADIR:
             options += ['--datadir', settings.ORCA_SLICER_DATADIR]
 
-        result = _run_orca(base_command + options + [str(project)], base_command, tmp_dir)
-        if result.returncode != 0 and _has_empty_first_layer(result):
-            # Orient runs before arranging, so the turned model is still
-            # put in the middle of the plate.
+        # Orient runs before arranging, so the turned model is still put in
+        # the middle of the plate.
+        orient = ['--orient', '1']
+        first = (orient if job.auto_orient else []) + options
+        result = _run_orca(base_command + first + [str(project)], base_command, tmp_dir)
+        if result.returncode != 0 and not job.auto_orient and _has_empty_first_layer(result):
             result = _run_orca(
-                base_command + ['--orient', '1'] + options + [str(project)],
+                base_command + orient + options + [str(project)],
                 base_command, tmp_dir,
             )
         if result.returncode != 0:
@@ -184,7 +190,7 @@ def slice_to_3mf(job):
             if _has_empty_first_layer(result):
                 message = (
                     'The model has no flat side to stand on, even after OrcaSlicer '
-                    'turned it: turn on supports in the template, or ask the student to '
+                    'turned it: Retry with Supports ticked, or ask the student to '
                     'flatten the bottom.\n' + message
                 )
             raise SlicingFailed(message)

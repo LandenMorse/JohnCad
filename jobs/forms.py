@@ -119,6 +119,8 @@ class JobApprovalForm(forms.Form):
             'invalid': UNAVAILABLE,
         },
     )
+    supports = forms.BooleanField(required=False)
+    auto_orient = forms.BooleanField(required=False)
 
     @staticmethod
     def approval_choices():

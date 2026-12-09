@@ -66,14 +66,15 @@ def _template_for_approval(job, printer, template):
     return next((t for t in (kept, printer.default_template) if t in offered), None)
 
 
-def approve_job(job, printer=None, template=None):
+def approve_job(job, printer=None, template=None, supports=None, auto_orient=None):
     """Approve a pending job, or re-queue one whose slicing failed.
 
     `printer` and `template` are the teacher's choice: the printer decides
     which Bambuddy printer the job goes to, the template (one of that
     printer's) is what it is sliced into. Without a printer the job's existing
     one is kept; without a template, see `_template_for_approval`. A job can't
-    be approved without both (returns False).
+    be approved without both (returns False). `supports` and `auto_orient`
+    (see Job) are set when given and kept when None.
 
     Slicing itself happens later in the `slice_worker` command, so this returns
     immediately. Returns False if the job wasn't in a state that can be
@@ -85,12 +86,16 @@ def approve_job(job, printer=None, template=None):
     template = _template_for_approval(job, printer, template)
     if template is None:
         return False
+    options = {'printer': printer, 'template': template}
+    if supports is not None:
+        options['supports'] = supports
+    if auto_orient is not None:
+        options['auto_orient'] = auto_orient
     approved = Job.objects.filter(pk=job.pk, status=Job.Status.PENDING).update(
         status=Job.Status.APPROVED,
         approved_at=timezone.now(),
         slicing_error='',
-        printer=printer,
-        template=template,
+        **options,
     )
     if approved:
         return True
@@ -103,7 +108,7 @@ def approve_job(job, printer=None, template=None):
             status=Job.Status.APPROVED,
             slicing_started_at__isnull=True,
         ).exclude(slicing_error='').update(
-            slicing_error='', printer=printer, template=template,
+            slicing_error='', **options,
         )
     )
 

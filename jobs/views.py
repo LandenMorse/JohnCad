@@ -180,7 +180,11 @@ def review_approve(request, pk):
         messages.error(request, f'Job #{job.id}: {form.errors["target"][0]}')
         return _back_to_review(request)
     printer, template = form.cleaned_data['printer'], form.cleaned_data['template']
-    if approve_job(job, printer, template):
+    if approve_job(
+        job, printer, template,
+        supports=form.cleaned_data['supports'],
+        auto_orient=form.cleaned_data['auto_orient'],
+    ):
         messages.success(
             request,
             f'Job #{job.id} approved for {printer.name} with "{template.name}". It is '
