@@ -315,6 +315,18 @@ class Job(models.Model):
         blank=True,
         related_name='jobs',
     )
+    # The teacher's print-success choices when approving (slicing.py):
+    # `supports` turns on tree supports and `brim` a brim, whatever the
+    # template says (off means "as the template has it"); `auto_orient` has
+    # OrcaSlicer turn the model onto its best side before slicing (off: only
+    # if it would not stand). The slice worker's model check
+    # (`model_check.py`) ticks the ones a pending job looks like it needs.
+    PRINT_CHOICES = ('supports', 'brim', 'auto_orient')
+    supports = models.BooleanField(default=False)
+    brim = models.BooleanField(default=False)
+    auto_orient = models.BooleanField(default=False)
+    # What the model check found (model_check.check_model), None until done.
+    model_check = models.JSONField(null=True, blank=True, editable=False)
     status = models.CharField(
         max_length=20,
         choices=Status.choices,

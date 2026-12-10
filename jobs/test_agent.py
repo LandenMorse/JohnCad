@@ -455,11 +455,12 @@ class FakeBambuddy:
         self.uploads[file_id] = (filename, fileobj.read())
         return file_id
 
-    def enqueue(self, file_id, printer_id, manual_start):
+    def enqueue(self, file_id, printer_id, manual_start, print_options=None):
         self._maybe_fail('enqueue')
         queue_id = str(500 + len(self.queue))
         self.queue[queue_id] = {'file': file_id, 'printer': printer_id,
-                                'manual_start': manual_start, 'status': 'pending'}
+                                'manual_start': manual_start, 'status': 'pending',
+                                'print_options': print_options}
         return queue_id
 
     def start_item(self, queue_id):
@@ -554,7 +555,8 @@ class AgentProgramTests(AgentProgramBase):
         filename, data = self.bambuddy.uploads['100']
         self.assertEqual((filename, data), (f'johncad-job-{job.id}.gcode.3mf', PAYLOAD))
         self.assertEqual(self.bambuddy.queue['500'],
-                         {'file': '100', 'printer': 4, 'manual_start': True, 'status': 'pending'})
+                         {'file': '100', 'printer': 4, 'manual_start': True, 'status': 'pending',
+                          'print_options': {'bed_levelling': True, 'layer_inspect': True}})
         ranges = [r for m, p, r in self.session.calls if p.endswith('/file/')]
         self.assertEqual(ranges, ['bytes=0-4095', 'bytes=4096-8191', 'bytes=8192-10499'])
         job.refresh_from_db()
@@ -782,6 +784,13 @@ class AgentProgramTests(AgentProgramBase):
         self.assertIsNotNone(lock)
         self.addCleanup(lock.close)
         self.assertIsNone(johncad_agent.acquire_lock(self.state_dir))
+
+    def test_print_options_can_be_turned_off(self):
+        config = johncad_agent.Config({
+            'AGENT_BED_LEVELLING': '0', 'AGENT_FIRST_LAYER_INSPECTION': 'off'})
+        self.assertEqual(config.print_options, {})
+        self.assertEqual(johncad_agent.Config({}).print_options,
+                         {'bed_levelling': True, 'layer_inspect': True})
 
     def test_config_problems(self):
         self.config.chunk_size = 4 * 1024 * 1024

@@ -1,14 +1,17 @@
 import logging
 import math
 from datetime import timedelta
+from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from .model_check import check_model
 from .models import Job, Printer
 from .slicing import SlicerNotConfigured, SlicingFailed, slice_to_3mf
+from .threemf import read_stl
 
 logger = logging.getLogger(__name__)
 
@@ -66,14 +69,15 @@ def _template_for_approval(job, printer, template):
     return next((t for t in (kept, printer.default_template) if t in offered), None)
 
 
-def approve_job(job, printer=None, template=None):
+def approve_job(job, printer=None, template=None, **choices):
     """Approve a pending job, or re-queue one whose slicing failed.
 
     `printer` and `template` are the teacher's choice: the printer decides
     which Bambuddy printer the job goes to, the template (one of that
     printer's) is what it is sliced into. Without a printer the job's existing
     one is kept; without a template, see `_template_for_approval`. A job can't
-    be approved without both (returns False).
+    be approved without both (returns False). `choices` are the teacher's
+    print choices (Job.PRINT_CHOICES, True/False); any not given are kept.
 
     Slicing itself happens later in the `slice_worker` command, so this returns
     immediately. Returns False if the job wasn't in a state that can be
@@ -85,12 +89,15 @@ def approve_job(job, printer=None, template=None):
     template = _template_for_approval(job, printer, template)
     if template is None:
         return False
+    unknown = set(choices) - set(Job.PRINT_CHOICES)
+    if unknown:
+        raise TypeError(f'Unknown print choices: {sorted(unknown)}')
+    options = {'printer': printer, 'template': template, **choices}
     approved = Job.objects.filter(pk=job.pk, status=Job.Status.PENDING).update(
         status=Job.Status.APPROVED,
         approved_at=timezone.now(),
         slicing_error='',
-        printer=printer,
-        template=template,
+        **options,
     )
     if approved:
         return True
@@ -103,7 +110,7 @@ def approve_job(job, printer=None, template=None):
             status=Job.Status.APPROVED,
             slicing_started_at__isnull=True,
         ).exclude(slicing_error='').update(
-            slicing_error='', printer=printer, template=template,
+            slicing_error='', **options,
         )
     )
 
@@ -151,6 +158,31 @@ def reset_stale_claims():
     if released:
         logger.warning('Released %s stale slicing claim(s).', released)
     return released
+
+
+def check_next_model():
+    """Run the model check (model_check.py) on the oldest pending job that
+    hasn't had one, and tick the print choices it suggests while the job is
+    still pending. Returns False if there was nothing to check. Run by the
+    slice worker when it has nothing to slice: reading a big .stl takes a
+    while."""
+    job = (
+        Job.objects.filter(status=Job.Status.PENDING, model_check__isnull=True)
+        .select_related('attachment').order_by('created_at', 'pk').first()
+    )
+    if job is None:
+        return False
+    try:
+        result = check_model(*read_stl(Path(job.attachment.file.path).read_bytes()))
+    except Exception as exc:  # noqa: BLE001 - a bad file must not stop the worker
+        logger.warning('Model check of job #%s failed: %s', job.pk, exc)
+        result = {'error': str(exc) or exc.__class__.__name__, 'suggest': [], 'notes': []}
+    ticked = {name: True for name in result['suggest'] if name in Job.PRINT_CHOICES}
+    unchecked = Job.objects.filter(pk=job.pk, model_check__isnull=True)
+    if not unchecked.filter(status=Job.Status.PENDING).update(model_check=result, **ticked):
+        # Approved meanwhile: the teacher's choices stand.
+        unchecked.update(model_check=result)
+    return True
 
 
 def claim_next_job():

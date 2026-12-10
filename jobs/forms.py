@@ -1,7 +1,7 @@
 from django import forms
 from django.db import transaction
 
-from .models import AddPrinterTicket, Printer, SlicerTemplate
+from .models import AddPrinterTicket, Job, Printer, SlicerTemplate
 
 
 class SerialNumberField(forms.CharField):
@@ -119,6 +119,13 @@ class JobApprovalForm(forms.Form):
             'invalid': UNAVAILABLE,
         },
     )
+    supports = forms.BooleanField(required=False)
+    brim = forms.BooleanField(required=False)
+    auto_orient = forms.BooleanField(required=False)
+
+    def print_choices(self):
+        """The ticked boxes, as approve_job's keyword arguments."""
+        return {name: self.cleaned_data[name] for name in Job.PRINT_CHOICES}
 
     @staticmethod
     def approval_choices():

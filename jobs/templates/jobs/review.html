@@ -59,12 +59,15 @@
         </div>
         {% if job.slicing_error %}<div class="error-detail">{{ job.slicing_error|linebreaksbr }}</div>{% endif %}
         {% if job.dispatch_error %}<div class="error-detail">{{ job.dispatch_error }}</div>{% endif %}
+        {% if job.sliced_file %}<img class="plate-preview" src="{% url 'job-picture' job.pk %}" alt="The sliced plate of job {{ job.pk }}" loading="lazy" onerror="this.remove()">{% endif %}
+        {% if job.model_check.notes %}<ul class="model-check">{% for note in job.model_check.notes %}<li>{{ note }}</li>{% endfor %}</ul>
+        {% elif job.model_check.error %}<div class="cell-sub">Could not check the model: {{ job.model_check.error }}</div>{% endif %}
         <dl class="printer-facts">
             <dt>Student</dt>
             <dd>{{ job.user.username }}{% if job.user.get_full_name %}<div class="cell-sub">{{ job.user.get_full_name }}</div>{% endif %}</dd>
             <dt>Class</dt><dd>{{ job.classroom.name|default:"—" }}</dd>
             <dt>Printer</dt>
-            <dd>{{ job.printer.name|default:"—" }}{% if job.template %}<div class="cell-sub">{{ job.template.name }}</div>{% endif %}</dd>
+            <dd>{{ job.printer.name|default:"—" }}{% if job.template %}<div class="cell-sub">{{ job.template.name }}{% if job.supports %} &middot; supports{% endif %}{% if job.brim %} &middot; brim{% endif %}{% if job.auto_orient %} &middot; auto-orient{% endif %}</div>{% endif %}</dd>
             {% if job.print_seconds or job.filament_grams %}<dt>Estimate</dt>
             <dd>{{ job.print_seconds|duration:"s"|default:"—" }}{% if job.filament_grams %} &middot; {{ job.filament_grams|floatformat:0 }} g filament{% endif %}</dd>{% endif %}
             <dt>Uploaded</dt><dd>{{ job.attachment.uploaded_at }}</dd>
@@ -85,6 +88,9 @@
                 </optgroup>
                 {% endfor %}
             </select>
+            <label title="Tree supports under overhangs, whatever the template says"><input type="checkbox" name="supports"{% if job.supports %} checked{% endif %}> Supports</label>
+            <label title="A 5 mm brim around the base, so tall or small models stay stuck down"><input type="checkbox" name="brim"{% if job.brim %} checked{% endif %}> Brim</label>
+            <label title="Let OrcaSlicer turn the model onto its best side before slicing"><input type="checkbox" name="auto_orient"{% if job.auto_orient %} checked{% endif %}> Auto-orient</label>
             <button type="submit" class="btn-success">{% if job.slicing_state == 'failed' %}Retry{% else %}Approve{% endif %}</button>
         </form>
         {% endif %}

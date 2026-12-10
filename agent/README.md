@@ -113,7 +113,10 @@ to be allowed for the Pi first (ask IT; the agent can't work around it).
    pages. While a printer prints, the agent also sends the site one camera
    frame a minute (`AGENT_SNAPSHOT_INTERVAL`, 0 turns it off), and one
    whenever staff ask for it on `/printers/`, so each
-   printer's camera needs to be on in Bambuddy. Pin `BAMBUDDY_VERSION` in a `.env` next to
+   printer's camera needs to be on in Bambuddy. Each job is queued with bed
+   levelling and first-layer inspection on (`AGENT_BED_LEVELLING=0`,
+   `AGENT_FIRST_LAYER_INSPECTION=0` turn them off). Turn on spaghetti
+   detection on each printer yourself (printer screen or Bambuddy). Pin `BAMBUDDY_VERSION` in a `.env` next to
    `docker-compose.yml` once you have a version that works.
 3. **Config**:
    ```bash

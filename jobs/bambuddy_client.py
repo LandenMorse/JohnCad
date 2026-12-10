@@ -332,15 +332,31 @@ class BambuddyClient:
         data = self._request('POST', UPLOAD_PATH, files={UPLOAD_FIELD: (filename, fileobj)})
         return self._id(data, 'upload')
 
-    def enqueue(self, file_id, printer_id, manual_start):
+    def enqueue(self, file_id, printer_id, manual_start, print_options=None):
         """Add a library file to a printer's queue. Returns the queue item id.
-        With manual_start the item waits for start_item() (plate cleared)."""
+        With manual_start the item waits for start_item() (plate cleared).
+        `print_options` (see print_options()) go in the queue item as they are."""
         body = {
             'library_file_id': as_int(file_id),
             'printer_id': as_int(printer_id),
             'manual_start': bool(manual_start),
+            **(print_options or {}),
         }
         return self._id(self._request('POST', QUEUE_PATH, json=body), 'queue')
+
+    @staticmethod
+    def print_options(bed_levelling=False, first_layer_inspection=False):
+        """Queue item fields that make the printer check before and while it
+        prints (Bambuddy's PrintQueueItemCreate). Left out, Bambuddy uses
+        bed_levelling "auto" (the printer decides) and layer_inspect False.
+        True is sent, not "on": Bambuddy reads True as "on", and older
+        Bambuddy versions took a plain bool."""
+        options = {}
+        if bed_levelling:
+            options['bed_levelling'] = True
+        if first_layer_inspection:
+            options['layer_inspect'] = True
+        return options
 
     def start_item(self, queue_id):
         """Release a staged queue item: the plate is clear, print it next.

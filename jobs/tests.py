@@ -30,6 +30,7 @@ from .dispatch import (
 from .models import Job, Printer, SlicerTemplate
 from .services import approve_job, claim_next_job, reset_stale_claims, slice_claimed_job
 from .slicing import SlicerNotConfigured, SlicingFailed, describe_failure, slice_to_3mf
+from .threemf import SUPPORT_SETTINGS
 
 User = get_user_model()
 
@@ -943,6 +944,35 @@ class SlicingOutputTests(ReviewTestBase):
         self.assertIn('<vertex x="-5" y="-5" z="0"/>', mesh)
         self.assertIn('<triangle v1="0" v2="1" v3="2"/>', mesh)
 
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_supports_are_turned_on_in_the_project(self):
+        projects = []
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template, supports=True)
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=fake_orca([], projects)):
+            slice_to_3mf(job)
+        settings = json.loads(projects[0]['Metadata/project_settings.config'])
+        self.assertEqual(settings, {**PROJECT_SETTINGS, **SUPPORT_SETTINGS})
+        self.assertEqual(settings['enable_support'], '1')
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_auto_orient_orients_on_the_first_run(self):
+        commands = []
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template, auto_orient=True)
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=fake_orca(commands)):
+            slice_to_3mf(job)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][commands[0].index('--orient') + 1], '1')
+
+    @override_settings(ORCA_SLICER_CMD='orca')
+    def test_auto_orient_is_not_retried(self):
+        commands = []
+        job = self.make_job(status=Job.Status.APPROVED, template=self.template, auto_orient=True)
+        fails = self.orca_that_fails_flat(commands, fail_with_orient=True)
+        with mock.patch('jobs.slicing.subprocess.run', side_effect=fails):
+            with self.assertRaises(SlicingFailed):
+                slice_to_3mf(job)
+        self.assertEqual(len(commands), 1)
+
     def orca_that_fails_flat(self, commands, fail_with_orient=False):
         """Orca that reports an empty first layer, unless told to orient."""
         empty_first_layer = (
@@ -991,7 +1021,7 @@ class SlicingOutputTests(ReviewTestBase):
         self.assertEqual(len(commands), 2)
         message = str(caught.exception)
         self.assertTrue(message.startswith('The model has no flat side to stand on'))
-        self.assertIn('turn on supports in the template', message)
+        self.assertIn('Retry with Supports ticked', message)
         self.assertIn('slicing failed', message)
 
     @override_settings(ORCA_SLICER_CMD='orca')
@@ -1085,6 +1115,31 @@ class ApprovalChoiceTests(ReviewTestBase):
             (job.status, job.printer, job.template), (Job.Status.APPROVED, self.p1, self.fine),
         )
         self.assertContains(response, 'approved for X1C with &quot;Fine&quot;')
+
+    def test_approve_sets_supports_and_auto_orient(self):
+        job = self.make_job()
+        self.client.post(reverse('job-review-approve', args=[job.pk]), {
+            'target': f'{self.p1.pk}:{self.fine.pk}', 'supports': 'on', 'auto_orient': 'on',
+        })
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.supports, job.auto_orient), (Job.Status.APPROVED, True, True))
+
+    def test_slicing_retry_can_turn_the_toggles_off(self):
+        job = self.make_job(
+            status=Job.Status.APPROVED, slicing_error='spaghetti', printer=self.p1,
+            template=self.template, supports=True, auto_orient=True,
+        )
+        self.client.post(reverse('job-review-approve', args=[job.pk]), {
+            'target': f'{self.p1.pk}:{self.template.pk}',
+        })
+        job.refresh_from_db()
+        self.assertEqual((job.slicing_error, job.supports, job.auto_orient), ('', False, False))
+
+    def test_the_review_page_offers_the_toggles(self):
+        self.make_job()
+        response = self.client.get(reverse('job-review'))
+        self.assertContains(response, 'name="supports"')
+        self.assertContains(response, 'name="auto_orient"')
 
     def test_approve_without_a_choice_is_refused(self):
         job = self.make_job()
