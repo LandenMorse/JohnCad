@@ -17,7 +17,7 @@ from attachments.models import Attachment
 
 from .bambuddy import BambuddyError, BambuddyNotConfigured
 from . import printer_tickets
-from .dispatch import next_staged_jobs, plate_cleared, retry_dispatch
+from .dispatch import move_job, move_targets, next_staged_jobs, plate_cleared, retry_dispatch
 from .forms import AddPrinterTicketForm, JobApprovalForm, PrinterForm, SlicerTemplateForm
 from .models import (
     AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, PrintRun, SlicerTemplate,
@@ -131,6 +131,8 @@ def review(request):
     else:
         selected = ''
     jobs = list(jobs)
+    for job in jobs:
+        job.move_targets = list(move_targets(job)) if job.status == Job.Status.QUEUED else []
     return render(request, 'jobs/review.html', {
         'jobs': jobs,
         'job_groups': _group_by_status(jobs),
@@ -221,6 +223,28 @@ def review_retry_dispatch(request, pk):
         messages.success(request, f'Job #{job.id} will be sent to the printer again.')
     else:
         messages.error(request, f'Job #{job.id} can no longer be retried.')
+    return _back_to_review(request)
+
+
+@staff_required
+@require_POST
+def review_move(request, pk):
+    """Move a queued job that hasn't started to another printer that offers
+    its template (dispatch.move_job)."""
+    job = get_object_or_404(jobs_visible_to(request.user), pk=pk)
+    chosen = request.POST.get('printer', '')
+    printer = Printer.objects.filter(pk=chosen).first() if chosen.isdigit() else None
+    if printer is not None and move_job(job, printer):
+        messages.success(
+            request,
+            f'Job #{job.id} moved to {printer.name}; it will be sent there shortly.',
+        )
+    else:
+        messages.error(
+            request,
+            f'Job #{job.id} can no longer be moved to that printer: it may be starting '
+            'or being sent to its printer. Try again in a minute.',
+        )
     return _back_to_review(request)
 
 

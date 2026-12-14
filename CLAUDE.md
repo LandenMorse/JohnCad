@@ -77,6 +77,14 @@ self-hosted **Bambuddy**. Django never talks to printers or to Bambuddy.
   Bambuddy printer the job is enqueued on and which "Plate cleared, release
   next" button (one per printer on `/queue/`) starts it. Jobs with no printer
   only exist from before printers did; the agent still handles those.
+- **Moving a queued job** (`/review/`, `job-review-move`,
+  `dispatch.move_targets()`/`move_job()`): a queued job that isn't starting
+  or being sent can be moved to another in-use printer that offers the
+  template it was sliced with (same sliced file). Not yet sent: only
+  `Job.printer` changes. Already staged in Bambuddy (agent mode with
+  `BAMBUDDY_STAGED` only): its queue item goes to `Job.cancel_queue_id` for
+  the agent to cancel and the job is sent again, reusing `bambuddy_file_id`.
+  Not yet run against a live Bambuddy.
 - **Printers page** (`/printers/`, staff only; `jobs/views.py`,
   `jobs/forms.py`): a grid of printer cards (Ready / Not in use / Needs a
   template, serial, templates with the default marked), the template library

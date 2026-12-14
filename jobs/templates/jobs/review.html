@@ -101,6 +101,17 @@
             <button type="submit" class="btn-success">Retry</button>
         </form>
         {% endif %}
+        {% if job.move_targets %}
+        <form method="post" action="{% url 'job-review-move' job.pk %}" class="inline-form" data-busy>
+            {% csrf_token %}
+            {% if selected_classroom %}<input type="hidden" name="classroom" value="{{ selected_classroom }}">{% endif %}
+            <select name="printer" required aria-label="Printer to move job {{ job.pk }} to">
+                <option value="">Move to&hellip;</option>
+                {% for printer in job.move_targets %}<option value="{{ printer.pk }}">{{ printer.name }}</option>{% endfor %}
+            </select>
+            <button type="submit">Move</button>
+        </form>
+        {% endif %}
         {% if job.status == 'pending' %}
         <form method="post" action="{% url 'job-review-reject' job.pk %}">
             {% csrf_token %}

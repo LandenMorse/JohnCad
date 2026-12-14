@@ -393,3 +393,49 @@ def agent_report_release_failed(job, message):
         ).update(release_requested_at=None,
                  release_error=message or 'The print agent could not start the print.')
     )
+
+
+def move_targets(job):
+    """The printers queued `job` can be moved to: other in-use printers that
+    offer the template it was sliced with (so the same sliced file prints
+    there). Empty if the job can't be moved now (see move_job)."""
+    if not _movable(job) or job.template_id is None:
+        return Printer.objects.none()
+    return (Printer.objects.filter(is_active=True, templates=job.template_id)
+            .exclude(pk=job.printer_id).distinct())
+
+
+def _movable(job):
+    if (job.status != Job.Status.QUEUED or job.released_at or job.release_requested_at
+            or job.dispatch_started_at):
+        return False
+    if not job.bambuddy_queue_id:
+        return True
+    # Already staged in Bambuddy on the old printer: the print agent cancels
+    # that queue item (cancel_queue_id), one at a time, and enqueues it again.
+    return settings.BAMBUDDY_VIA_AGENT and settings.BAMBUDDY_STAGED and not job.cancel_queue_id
+
+
+def move_job(job, printer):
+    """Teacher moves a queued job that hasn't started to `printer` (one of
+    move_targets). A job already staged in Bambuddy is taken off the old
+    printer's queue and sent again (reusing the uploaded file). Returns
+    False if the job can't be moved (it is starting, being sent, ...)."""
+    if not move_targets(job).filter(pk=printer.pk).exists():
+        return False
+    fields = {'printer': printer, 'dispatch_error': '', 'release_error': ''}
+    if job.bambuddy_queue_id:
+        fields.update(bambuddy_queue_id='', cancel_queue_id=job.bambuddy_queue_id,
+                      dispatched_at=None)
+    still = Job.objects.filter(
+        pk=job.pk, status=Job.Status.QUEUED, printer=job.printer_id,
+        bambuddy_queue_id=job.bambuddy_queue_id,
+        released_at__isnull=True, release_requested_at__isnull=True,
+        dispatch_started_at__isnull=True,
+    )
+    if job.bambuddy_queue_id:
+        still = still.filter(cancel_queue_id='')
+    moved = still.update(**fields)
+    if moved:
+        logger.info('Job #%s moved to %s.', job.id, printer.name)
+    return bool(moved)

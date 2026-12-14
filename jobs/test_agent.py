@@ -19,9 +19,10 @@ from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from . import dispatch
 from .bambuddy_client import BambuddyError, summarize_archive, summarize_printer_status
-from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, PrintRun
-from .tests import ReviewTestBase
+from .models import AddPrinterTicket, Job, Printer, PrinterAgent, PrinterSnapshot, PrintRun, SlicerTemplate
+from .tests import ReviewTestBase, template_3mf
 
 if sys.platform == 'win32':
     # The agent locks its state dir with fcntl, which only exists on Unix
@@ -1024,3 +1025,61 @@ class AgentPrinterActivityTests(AgentProgramBase):
         self.prog.run_once()
         job.refresh_from_db()
         self.assertEqual(job.cancel_queue_id, '')
+
+
+class MoveJobTests(AgentTestBase):
+    """Teachers move a queued job to another printer offering its template."""
+    def setUp(self):
+        super().setUp()
+        self.x1c.set_templates([self.template])
+        self.p1s.set_templates([self.template])
+        self.client.force_login(self.teacher)
+
+    def move(self, job, printer):
+        return self.client.post(reverse('job-review-move', args=[job.pk]),
+                                {'printer': printer.pk})
+
+    def test_staged_job_is_cancelled_and_sent_again(self):
+        job = self.dispatched(template=self.template)
+        self.move(job, self.p1s)
+        job.refresh_from_db()
+        self.assertEqual((job.printer, job.bambuddy_queue_id, job.cancel_queue_id,
+                          job.bambuddy_file_id, job.dispatched_at),
+                         (self.p1s, '', '70', '7', None))
+        poll = self.api('get', 'poll/').json()
+        self.assertEqual(poll['cancel'], [{'id': job.id, 'bambuddy_queue_id': '70'}])
+        self.assertEqual(poll['dispatch'][0]['id'], job.id)
+        self.assertEqual(poll['dispatch'][0]['printer_id'], 9)
+
+    def test_job_not_yet_sent_only_changes_printer(self):
+        job = self.sliced(template=self.template)
+        self.move(job, self.p1s)
+        job.refresh_from_db()
+        self.assertEqual((job.printer, job.cancel_queue_id), (self.p1s, ''))
+
+    def test_only_printers_with_the_jobs_template(self):
+        other = SlicerTemplate.objects.create(name='Other', file=template_3mf())
+        self.p1s.set_templates([other])
+        job = self.dispatched(template=self.template)
+        self.assertEqual(list(dispatch.move_targets(job)), [])
+        self.move(job, self.p1s)
+        job.refresh_from_db()
+        self.assertEqual(job.printer, self.x1c)
+
+    def test_not_while_starting_or_being_sent(self):
+        for fields in ({'release_requested_at': timezone.now()},
+                       {'released_at': timezone.now()},
+                       {'bambuddy_queue_id': '', 'dispatch_started_at': timezone.now()}):
+            job = self.dispatched(template=self.template, **fields)
+            self.move(job, self.p1s)
+            job.refresh_from_db()
+            self.assertEqual(job.printer, self.x1c, fields)
+
+    def test_review_page_offers_the_move(self):
+        job = self.dispatched(template=self.template)
+        response = self.client.get(reverse('job-review'))
+        self.assertContains(response, reverse('job-review-move', args=[job.pk]))
+
+    def test_teacher_of_another_class_cannot_move(self):
+        job = self.dispatched(template=self.template, classroom=None)
+        self.assertEqual(self.move(job, self.p1s).status_code, 404)
