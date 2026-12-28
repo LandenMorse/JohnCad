@@ -57,13 +57,14 @@ and test it on any computer in about five minutes, without a Pi or a printer.
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, tests, CI, conventions, migration rules |
 | [agent/README.md](agent/README.md) | The printer Pi: print agent and Bambuddy |
 | [docs/bambuddy.md](docs/bambuddy.md) | How JohnCad uses Bambuddy, its API details, and the optional direct mode |
-| [CLAUDE.md](CLAUDE.md) | Current implementation status and open items |
+| [CLAUDE.md](CLAUDE.md) | Production standards, architecture notes, and what is still open or unconfirmed |
 
 ## Contents
 
 - [Quick start](#quick-start)
 - [Setup](#setup) (development)
 - [Site Pi setup](#site-pi-setup-production)
+- [Production checklist](#production-checklist)
 - [Printer Pi](#printer-pi-print-agent-and-bambuddy)
 - [Helper commands](#helper-commands)
 - [Program layout](#program-layout)
@@ -79,9 +80,8 @@ production.
 ### Requirements
 
 - Python 3.13
-- Docker + Docker Compose (for Postgres locally, and for the full
-  containerized stack)
-- (Production only) OrcaSlicer, installed as a Flatpak
+- Docker + Docker Compose (for Postgres)
+- (Production only) OrcaSlicer 2.1 or newer, installed as a Flatpak
   (`com.orcaslicer.OrcaSlicer`), on the host running Django
 
 ### 1. Clone and create a virtualenv
@@ -101,29 +101,38 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Then edit `.env` as needed. All variables (see `.env.example` for the full,
-commented list):
+Then edit `.env` as needed (`.env.example` has comments on each). The first
+group matters on every production site:
 
-| Variable | Purpose                                                                                                                   |
-|---|---------------------------------------------------------------------------------------------------------------------------|
-| `SECRET_KEY` | Django secret key — change for anything beyond local dev                                                                  |
-| `DEBUG` | `True`/`False`                                                                                                            |
-| `ALLOWED_HOSTS` | Comma-separated hostnames                                                                                                 |
-| `CSRF_TRUSTED_ORIGINS` | Comma-separated origins, e.g. `https://print.example.org` — needed once served through Caddy on a real domain             |
-| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | Postgres credentials                                                                                                      |
-| `POSTGRES_HOST` | `localhost` for host-venv dev; `docker compose up` overrides this to `db` automatically for the containerized web service |
-| `POSTGRES_PORT` | Default `5432`                                                                                                            |
-| `ORCA_SLICER_CMD` | Command to launch OrcaSlicer, default `flatpak run com.orcaslicer.OrcaSlicer`                                             |
-| `ORCA_SLICER_DATADIR` | Optional OrcaSlicer `--datadir`                                                                                           |
-| `ORCA_SLICER_TIMEOUT` | Slicing timeout in seconds, default `300`                                                                                 |
+| Variable | Purpose |
+|---|---|
+| `SECRET_KEY` | Django secret key. Without `DEBUG=True` the site won't start until this is a real value; `setup-site.sh` generates one |
+| `DEBUG` | `False` unless set to `True`. Only for local development |
+| `ALLOWED_HOSTS` | Comma-separated hostnames |
+| `CSRF_TRUSTED_ORIGINS` | Comma-separated origins, e.g. `https://print.example.org`. Needed once the site is served through Caddy on a real domain |
 | `HTTPS_ENABLED` | `True` once the site is served over HTTPS (marks cookies Secure) |
+| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | Postgres credentials |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | Default `localhost` and `5432`: Postgres runs in Docker and publishes its port on this machine only |
 | `BAMBUDDY_VIA_AGENT` | `True` (the supported setup): a print agent on the printer Pi pulls jobs from `/agent-api/` (see [`agent/`](agent/README.md)). `setup-site.sh` sets it |
 | `BAMBUDDY_STAGED` | `True` (default): jobs wait in Bambuddy until staff release them after clearing the plate |
+| `BACKUP_DIR` / `BACKUP_KEEP` | Where `scripts/backup.sh` writes (default `backups/`; use a USB drive) and how many to keep (default 14) |
+
+The rest have defaults that suit most sites:
+
+| Variable | Purpose |
+|---|---|
+| `ORCA_SLICER_CMD` | Command to launch OrcaSlicer, default `flatpak run com.orcaslicer.OrcaSlicer` |
+| `ORCA_SLICER_DATADIR` | Optional OrcaSlicer `--datadir` |
+| `ORCA_SLICER_TIMEOUT` | Slicing timeout in seconds, default `300` |
 | `AGENT_CLAIM_TIMEOUT` | Seconds before a job an agent stopped downloading is offered again, default `900` |
 | `AGENT_POLL_INTERVAL` | Seconds between agent check-ins, sent to agents, default `15` |
-| `BACKUP_DIR` / `BACKUP_KEEP` | Where `scripts/backup.sh` writes (default `backups/`; use a USB drive) and how many to keep (default 14) |
+| `LOG_DIR` / `LOG_LEVEL` | Where `johncad.log` is written (default `logs/`) and how much is logged (default `INFO`). Not in `.env.example`; add them if you need them |
+| `DATABASE_ENGINE` | `sqlite` for local development without Postgres. Leave blank on a real site |
 | `BAMBUDDY_URL` / `BAMBUDDY_API_KEY` / `BAMBUDDY_WEBHOOK_SECRET` / `BAMBUDDY_PRINTER_ID` / `BAMBUDDY_TIMEOUT` | **Direct mode only** (no print agent; [docs/bambuddy.md](docs/bambuddy.md)). With an agent these live in the printer Pi's `/etc/johncad-agent.env` instead |
 | `BAMBUDDY_VERSION` / `BAMBUDDY_PORT` | Image tag and port for the compose `bambuddy` service (set on the printer Pi) |
+
+The print agent has its own settings:
+[`agent/johncad-agent.env.example`](agent/johncad-agent.env.example).
 
 ### 3. Start Postgres
 
@@ -284,6 +293,26 @@ sudo systemctl enable --now johncad johncad-slicer johncad-backup.timer
 
 </details>
 
+### Production checklist
+
+What a site used by real students should have. `setup-site.sh` does the first
+three; the rest are yours.
+
+- [ ] `DEBUG=False`, and `SECRET_KEY` and `POSTGRES_PASSWORD` are generated values
+- [ ] gunicorn and Postgres listen on `127.0.0.1` only
+- [ ] `johncad`, `johncad-slicer` and `johncad-backup.timer` are enabled
+- [ ] Caddy serves the site over HTTPS, and `ALLOWED_HOSTS`,
+      `CSRF_TRUSTED_ORIGINS` and `HTTPS_ENABLED=True` are set to match
+- [ ] `BACKUP_DIR` is on another device, and you have restored a backup once
+      ([docs/operations.md](docs/operations.md#restoring))
+- [ ] A copy of `.env` is kept somewhere safe (backups leave it out)
+- [ ] An uptime monitor watches `https://<your-domain>/healthz/`
+- [ ] `BAMBUDDY_VERSION` on the printer Pi is pinned to a release, not `latest`
+- [ ] Both Pis run the same JohnCad version: update the site Pi first, then
+      the printer Pi
+- [ ] Teachers have **Staff status** only; superusers are kept to whoever runs
+      the site
+
 ### Printer Pi: print agent and Bambuddy
 
 A second Pi on the printers' network (the school's is a Pi 3) runs Bambuddy in
@@ -293,7 +322,8 @@ Docker and the print agent as a service. The full steps are in
 1. **Site Pi:** create the agent's key in `/admin/` > **Printer agents**
    (or `python manage.py create_agent_key school-pi`).
 2. **Printer Pi:** clone JohnCad, run `docker compose up -d bambuddy`,
-   create a Bambuddy API key, put both keys and the site's address in
+   create a Bambuddy API key and a Bambuddy user for adding printers (an API
+   key can't), put them, the agent's key and the site's address in
    `/etc/johncad-agent.env`, and install the `johncad-agent` service.
 3. **Teachers add the printers** on the **Printers** page (`/printers/`):
    name, IP address, access code and serial number. The print agent adds the
@@ -402,53 +432,38 @@ Three Django apps, split by feature, plus one project-level shared template:
 
 ```
 JohnCad/
-├── cms/                     # Django project (settings, root urls, wsgi/asgi)
-│   ├── settings.py          # all configuration, env-driven (see .env.example)
-│   ├── views.py             # /healthz/
-│   └── test_runner.py       # lets tests run from a clean clone
-├── templates/base.html      # shared layout every app's templates extend
-├── accounts/                 # Student identity
-│   ├── views.py                 # CmsLoginView
-│   ├── urls.py                   # login/, logout/
-│   ├── admin.py                    # re-registers User in the admin
-│   └── templates/accounts/          # login.html
-├── attachments/               # raw .stl upload & ownership
-│   ├── models.py                # Attachment
-│   ├── admin.py                   # AttachmentAdmin
-│   ├── forms.py                     # AttachmentForm
-│   ├── views.py                       # home/upload, delete, download
-│   ├── urls.py                          # '', attachments/<id>/{delete,download}/
-│   ├── migrations/                        # schema history
-│   └── templates/attachments/              # attachment_list.html
+├── cms/                        # Django project: settings, root URLs, /healthz/, test runner
+├── templates/base.html         # shared layout every app's templates extend
+├── static/                     # site.css, live.js (live page refresh), font
+├── accounts/                   # login, signup codes, classes
+│   ├── models.py               # Classroom, SignupCode
+│   ├── permissions.py          # staff_required, classes_visible_to
+│   └── views.py, forms.py, urls.py, admin.py, templates/
+├── attachments/                # raw .stl upload and ownership
+│   ├── models.py               # Attachment
+│   └── views.py, forms.py, urls.py, admin.py, templates/
 ├── jobs/                       # the print pipeline
-│   ├── models.py                 # Job (FK -> attachments.Attachment)
-│   ├── admin.py                    # JobAdmin + approve/reject actions
-│   ├── slicing.py                    # OrcaSlicer CLI integration
-│   ├── threemf.py                    # validates uploaded slicer templates (.3mf) and reads their presets
-│   ├── bambuddy_client.py              # Bambuddy REST API details + client, no Django (shared with agent/)
-│   ├── bambuddy.py                     # direct mode: Django wrapper for it (settings) + webhook parsing
-│   ├── dispatch.py                     # print agent state changes; direct mode: dispatch, status sync, release-next
-│   ├── agent_api.py, agent_urls.py     # print agent API, mounted at /agent-api/v1/
-│   ├── management/commands/            # slice_worker, create_agent_key, dispatch_worker (direct mode)
-│   ├── views.py                        # attachment_export, queue, review, printers, slicer templates
-│   ├── urls.py                           # attachments/<id>/export/, queue/, review/, printers/
-│   ├── api_views.py, api_urls.py           # direct mode: Bambuddy webhook, mounted at /api/
-│   ├── migrations/                           # schema history
-│   └── templates/jobs/                         # queue, review, printers, printer_detail, template_upload
-├── agent/                      # print agent for the printer Pi (johncad_agent.py, systemd unit, README)
-├── scripts/                    # setup-site.sh, update.sh, backup.sh, restore.sh, restore-drill.sh
-├── deploy/systemd/             # service and backup-timer units that setup-site.sh installs
-├── deploy/caddy/               # Caddyfile example (HTTPS in front of the site)
-├── .github/                    # CI workflow, Dependabot, pull request template
-├── static/css/site.css        # the site's one stylesheet
-├── docker-compose.yml           # db (site Pi) and bambuddy (printer Pi) services
-├── requirements.txt                  # Python dependencies
-├── requirements-dev.txt              # ruff and pip-audit, for development and CI
-├── .env.example                       # documented list of all env vars
-├── CLAUDE.md                           # architecture notes, current status, open items
-├── CONTRIBUTING.md                     # development setup, tests, CI, conventions
-├── docs/operations.md                  # updating, backups, restoring, troubleshooting
-└── docs/bambuddy.md                    # how JohnCad uses Bambuddy, its API facts, direct mode
+│   ├── models.py               # Job, Printer, SlicerTemplate, PrinterAgent, ...
+│   ├── views.py, forms.py, urls.py   # export, queue, review, printers, templates
+│   ├── services.py             # approve, reject, delete, slice claims, queue estimates
+│   ├── slicing.py              # OrcaSlicer command line
+│   ├── threemf.py              # reads, checks and builds .3mf files
+│   ├── model_check.py          # suggests supports, brim or auto-orient for a model
+│   ├── agent_api.py, agent_urls.py   # print agent API, mounted at /agent-api/v1/
+│   ├── dispatch.py             # sending and releasing jobs (agent and direct mode)
+│   ├── printer_tickets.py      # add-printer requests
+│   ├── printer_activity.py     # follows what the printers really print
+│   ├── bambuddy_client.py      # every Bambuddy API detail; no Django, shared with agent/
+│   ├── bambuddy.py, api_views.py, api_urls.py   # direct mode only: wrapper and webhook
+│   └── management/commands/    # slice_worker, create_agent_key, dispatch_worker (direct mode)
+├── agent/                      # print agent for the printer Pi, its systemd unit and README
+├── scripts/                    # setup-site, update, backup, restore, restore-drill, strip_3mf
+├── deploy/                     # systemd units and the Caddyfile example
+├── docs/                       # operations.md (runbook), bambuddy.md (Bambuddy API)
+├── .github/                    # CI workflow, Dependabot, code owners, pull request template
+├── docker-compose.yml          # db (site Pi) and bambuddy (printer Pi)
+├── requirements.txt            # pinned dependencies (requirements-dev.txt: ruff, pip-audit)
+└── .env.example                # the site's settings, with comments
 ```
 
 Dependency direction is one-way: `jobs` imports from `attachments` (the `Job.attachment`
@@ -458,7 +473,15 @@ query to populate the "My Jobs" table on a Student's dashboard.
 
 ## Models
 
-`Attachment` lives in `attachments/models.py`; `Job` lives in `jobs/models.py`.
+`Classroom` and `SignupCode` live in `accounts/models.py`, `Attachment` in
+`attachments/models.py`, and the rest in `jobs/models.py`.
+
+### `Classroom`, `SignupCode`
+
+| Model | Fields | Notes |
+|---|---|---|
+| `Classroom` | `name`, `teachers` (M2M), `students` (M2M), `created_by`, `created_at` | "Class" on the site. Decides which teachers review a job |
+| `SignupCode` | `code`, `classroom`, `created_by`, `created_at`, `expires_at` | 8 characters, any number of uses, expires after 24 hours. Revoking it sets `expires_at` to now |
 
 ### `Attachment`
 
@@ -468,19 +491,22 @@ The raw file a Student uploads.
 |---|---|
 | `user` | FK to `User`, `related_name='attachments'` |
 | `name` | Display name given at upload time |
-| `file` | The `.stl` itself — `FileExtensionValidator` restricts to `.stl`. Stored under `MEDIA_ROOT` (`private_media/`), never mounted at a public URL — only reachable via the owner-only `attachment_download` view |
+| `file` | The `.stl` itself — `FileExtensionValidator` restricts to `.stl`. Stored under `MEDIA_ROOT` (`private_media/`), never mounted at a public URL — only reachable via `attachment_download`: by its owner, teachers of a class it was submitted to, and superusers |
 | `uploaded_at` | Auto-set on creation |
 
 One Attachment can have many `Job`s (a Student can export/request-print the
 same file more than once).
 
-### `SlicerTemplate`, `Printer`
+### Printers and templates
 
 | Model | Fields | Notes |
 |---|---|---|
-| `SlicerTemplate` | `name`, `file`, `machine_preset`, `process_preset`, `filament_presets`, `uploaded_by`, `uploaded_at` | An OrcaSlicer project `.3mf` uploaded by a teacher, stored in `MEDIA_ROOT/slicer_templates/`. The three preset fields are read from the file at upload, for display. The file is never replaced: upload a new template instead |
-| `Printer` | `name`, `bambuddy_printer_id`, `serial_number`, `templates` (M2M), `default_template` (FK), `is_active` | Created by a successful add-printer ticket. `templates` are the ones teachers can choose for it. Its IP address and access code are kept by Bambuddy, not here |
+| `SlicerTemplate` | `name`, `file`, `machine_preset`, `process_preset`, `filament_presets`, `saved_with`, `uploaded_by`, `uploaded_at` | An OrcaSlicer or Bambu Studio project `.3mf` uploaded by a teacher, stored in `MEDIA_ROOT/slicer_templates/` without its models. The preset fields and the program that saved it are read from the file at upload, for display. The file is never replaced: upload a new template instead |
+| `Printer` | `name`, `bambuddy_printer_id`, `serial_number`, `templates` (M2M), `default_template` (FK), `is_active`, `live_status`, `status_at`, `plate_cleared_at`, `snapshot_requested_at` | Created by a successful add-printer ticket. `templates` are the ones teachers can choose for it. `live_status` is what the print agent last reported; it is ignored once out of date. Its IP address and access code are kept by Bambuddy, not here |
 | `AddPrinterTicket` | `name`, `ip_address`, `access_code`, `serial_number`, `status`, `error`, `bambuddy_printer_id`, `printer`, `requested_by`, `agent`, timestamps | A teacher's request to add a printer. Status: `pending -> adding -> succeeded`/`failed`, or `cancelled` |
+| `PrinterAgent` | `name`, `printers` (M2M), `handles_unassigned`, `is_active`, `key_hash`, `key_hint`, `last_seen_at` | A print agent and its key (stored hashed). No printers ticked = all printers |
+| `PrinterSnapshot` | `printer`, `image`, `taken_at` | The latest camera picture of a printer. Replaced by each new one, and left out of backups |
+| `PrintRun` | `printer`, `bambuddy_archive_id`, `name`, `status`, `started_at`, `job` | One print from Bambuddy's print archive, whether or not JohnCad started it. Kept for 90 days |
 
 A job is sliced into `Job.template`, which the teacher picks from the
 printer's templates when approving. There is no fallback: a job with no
@@ -496,31 +522,37 @@ actually moves through the approval → slicing → printing pipeline.
 |---|---|
 | `user` | FK to `User`, `related_name='jobs'` — who requested this print |
 | `attachment` | FK to `Attachment`, `related_name='jobs'` — what's being printed |
+| `classroom` | The class it was submitted to, which decides the teachers who review it. Null for a Student in no class |
 | `printer` / `template` | The `Printer` and `SlicerTemplate` the teacher chose when approving: where the job is sent and what it is sliced into. Null until approved |
+| `supports` / `brim` / `auto_orient` | The teacher's print choices when approving |
+| `model_check` | What the model check found, and the choices it suggested |
 | `status` | One of `pending`/`approved`/`queued`/`working`/`finished`/`rejected`/`failed` — see status table below |
 | `sliced_file` | Sliced `.gcode.3mf`, populated by `slicing.slice_to_3mf()` once a job is approved and slicing succeeds. Blank until then. |
+| `print_seconds` / `filament_grams` | The slicer's estimate, read from the sliced file |
 | `created_at` | Set when the Student clicks Export |
 | `slicing_started_at` | Set while the slice worker is slicing the job; blank otherwise |
 | `slicing_error` | Why the last slice failed; blank if none. Cleared on retry |
-| `approved_at` | Set when an admin approves; drives FIFO ordering of the queue |
+| `approved_at` | Set when a teacher approves; drives FIFO ordering of the queue |
 | `bambuddy_file_id` / `bambuddy_queue_id` | Bambuddy's ids for the uploaded file and the queue item; set by the print agent (or the dispatch worker in direct mode) |
-| `dispatch_started_at` | Set while the dispatch worker is sending the job |
+| `agent` | The print agent that took the job |
+| `dispatch_started_at` | Set while the print agent (or dispatch worker) is sending the job |
 | `dispatch_error` | Why the last dispatch or print failed; blank if none. Cleared on retry |
 | `dispatched_at` | When the job reached Bambuddy's queue |
-| `released_at` | When staff released it after clearing the plate |
+| `release_requested_at` / `released_at` / `release_error` | When staff pressed Plate cleared, when the print was started, and why it couldn't be |
+| `cancel_queue_id` | A leftover Bambuddy queue item the agent still has to cancel, for a job that was printed another way |
 | `working_at` / `finished_at` / `failed_at` | Set from the print agent's reports (or Bambuddy's webhook, in direct mode) |
 
 #### Job status lifecycle
 
 | Status | Set by | Meaning |
 |---|---|---|
-| `pending` | Student (Export click) | Awaiting admin review |
-| `approved` | Admin / teacher | Signed off; waiting for the `slice_worker` to slice it (shown as Waiting to slice / Slicing… / Slicing failed) |
+| `pending` | Student (Export click) | Waiting for a teacher's review |
+| `approved` | Teacher | Signed off; waiting for the `slice_worker` to slice it (shown as Waiting to slice / Slicing… / Slicing failed) |
 | `queued` | System, automatically | Sliced; being sent to Bambuddy by the print agent, then waiting there for the plate to be cleared (FIFO by `approved_at`) |
 | `working` | Print agent (reads Bambuddy's queue) | The print started |
 | `finished` | Print agent | The print completed |
 | `failed` | Print agent | The print failed or was stopped; a teacher can Retry it |
-| `rejected` | Admin | Declined instead of approved — terminal |
+| `rejected` | Teacher | Declined instead of approved — terminal |
 
 If slicing fails or the slicer isn't configured, the job stays parked in
 `approved` rather than silently disappearing — the reason
@@ -574,16 +606,28 @@ producing multiple independent jobs.
 
 ### Teacher review page (`/review/`)
 
-Staff accounts (`is_staff`, e.g. teachers) approve or reject jobs at
-`/review/` (`jobs/views.py`, shared logic in `jobs/services.py`). It lists
-every job — new and past — newest first, with **Approve** / **Reject**
-buttons for `pending` jobs and **Retry** for jobs whose slicing failed. Next
-to Approve (and Retry) is one dropdown of every ready printer's slicer
-templates ("X1C: PLA 0.2mm"); the choice sets the job's printer and template,
-and can be changed on a retry. It
-shows Waiting to slice / Slicing… / Slicing failed (with the reason) for
-approved jobs and refreshes itself while any are in progress. Non-staff users
-get a 403.
+Staff accounts (`is_staff`, e.g. teachers) review jobs at `/review/`
+(`jobs/views.py`, shared logic in `jobs/services.py`). Jobs are cards grouped
+by status, with the ones waiting for review first and the newest first in each
+group. The number waiting is also shown in the menu. Non-staff users get a 403.
+
+- **Approve** (or **Retry** after slicing failed): pick a printer and one of
+  its slicer templates in one dropdown ("X1C: PLA 0.2mm"). Both can be changed
+  on a retry.
+- **Print choices**, next to the dropdown: **Supports** (tree supports),
+  **Brim** (5 mm) and **Auto-orient** (let OrcaSlicer turn the model onto its
+  best side). Without Supports or Brim the template decides; without
+  Auto-orient the model is sliced the way the Student exported it.
+- **Model check**: when it has nothing to slice, the slice worker checks each
+  pending model for a flat base, height and overhangs, ticks the choices it seems to
+  need and says why on the card. These are rules of thumb; the teacher
+  decides.
+- **Progress**: Waiting to slice / Slicing… / Slicing failed (with the
+  reason), then Sending to printer… and Waiting for plate clear. Sliced jobs
+  show the plate picture, print time and filament.
+- **Retry** also re-sends a job that couldn't be sent or whose print failed.
+- **Reject** a pending job, or **Delete** any job that isn't queued or
+  printing. The Student's uploaded file is kept.
 
 ### Admin (`/admin/`, superusers only)
 
@@ -617,7 +661,9 @@ arranged and sliced with the template's settings, and the generated
 `queued`. The model is sliced the way the student exported it, unless
 OrcaSlicer finds "an empty first layer" (the model touches the bed only at a
 point or an edge): then it is sliced once more with `--orient 1`, which turns
-it onto its flattest side. The template is the job's `SlicerTemplate` file; a job without one
+it onto its flattest side. The teacher's print choices apply here too:
+**Auto-orient** passes `--orient 1` from the start, and **Supports** and
+**Brim** override the template's settings in `job.3mf`. The template is the job's `SlicerTemplate` file; a job without one
 stops in `approved` with the reason in `slicing_error`. No shell interpolation (`shell=True`) is used. Configurable via
 the `ORCA_SLICER_*` env vars above.
 
@@ -636,17 +682,33 @@ never shown again and is erased from the ticket as soon as it is closed.
 
 The top of the page is a grid with one card per printer: its name, serial
 number, whether it is **Ready**, **Not in use** or **Needs a template**, and
-the templates it offers. **Manage** opens the printer's own page
+the templates it offers. From the print agent's reports, each card also shows:
+
+- **Live status**: printing, idle or offline, time left, layer, the filament
+  loaded, and the plate filling in as it prints. Problems are listed under
+  "Needs attention" at the top of the page.
+- **Plate cleared**, when it isn't printing: starts the job waiting for that
+  printer. With none waiting, the next job to arrive starts straight away
+  (**Undo plate cleared** takes that back).
+- **A camera picture**, about once a minute while printing, or on request with
+  **Take a picture** when it isn't.
+- **Recent prints**, including ones started on the printer's screen or in
+  Bambuddy.
+
+**Manage** opens the printer's own page
 (`/printers/<id>/`), where a teacher can rename it, take it out of use, and
 tick its templates and default. Below the grid is the slicer template
 library (upload, download, delete; see [Slicer templates](#slicer-templates)).
 Logic: `jobs/printer_tickets.py`, `jobs/forms.py`, `jobs/threemf.py`.
 
-### Public print queue (`/queue/`)
+### Print queue (`/queue/`)
 
-Any logged-in Student (not just admins) can see what's currently `queued` or
-`working` — attachment name, uploader's username, and status. Read-only;
-there's no way for a Student to reorder or cancel jobs from here.
+Any logged-in Student (not just teachers) can see what's currently `queued` or
+`working`: attachment name, uploader's username, status, time left and an
+estimated finish. Prints started outside JohnCad are counted in the estimates.
+There's no way for a Student to reorder or cancel jobs from here. Staff also
+see when the print agent last checked in, and a **Plate cleared, release
+next** button for each printer with a job waiting.
 
 ### Print agent (`/agent-api/v1/`, `BAMBUDDY_VIA_AGENT=True`)
 
@@ -654,12 +716,15 @@ How jobs reach the printers: a print agent next to Bambuddy on the printer Pi
 (`agent/johncad_agent.py`, run as a systemd service) polls the site over HTTPS,
 claims sliced jobs, downloads them with HTTP Range requests (resumable,
 SHA-256 checked), uploads and enqueues them in its Bambuddy as staged items,
-and reports the queue item back. Staff see **Plate cleared, release next** on
-`/queue/`, which only records a request; the agent carries it out on its next
-check-in (a failure, such as a short spool, shows on `/queue/`). Failures are
+and reports the queue item back. **Plate cleared** (on `/queue/` and
+`/printers/`) only records a request; the agent carries it out on its next
+check-in (a failure, such as a short spool, shows on `/queue/`), and only on a
+printer it knows is connected and not printing. If another print starts on that
+printer first, the plate has to be cleared again. Failures are
 stored on the job and shown on `/review/` with a **Retry** button, and a failed
 print can be retried the same way. The agent reports print status from
-Bambuddy's queue. Agents authenticate with a key managed in `/admin/` >
+Bambuddy's queue, the printer's own status and Bambuddy's print archive, so a
+job reprinted from the printer's screen is followed too. Agents authenticate with a key managed in `/admin/` >
 Printer agents (stored hashed, revocable, optionally limited to some
 printers). API and setup: [`agent/README.md`](agent/README.md).
 
